@@ -8,13 +8,8 @@ Play your computer's sound on **several speakers at once** (built-in speakers, A
 Bluetooth speakers play 150–400 ms after a computer's own speakers. That's why playing to both at once sounds like an echo. Bluetooth Lag Sync delays each faster speaker just enough to line up with the slowest one. **Auto-match** measures every speaker's lag for you with the microphone.
 
 <p align="center">
-  <img src="docs/screenshots/macos.png" width="300" alt="EchoSync on macOS">
-  &nbsp;
-  <img src="docs/screenshots/windows-dark.png" width="300" alt="Bluetooth Lag Sync on Windows">
-  &nbsp;
-  <img src="docs/screenshots/linux-dark.png" width="300" alt="Bluetooth Lag Sync on Linux">
+  <img src="docs/screenshots/macos.png" width="360" alt="Bluetooth Lag Sync">
 </p>
-<p align="center"><sub>macOS menu bar app · Windows · Linux</sub></p>
 
 ## Features
 
