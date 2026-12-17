@@ -29,9 +29,18 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-swiftc -O -swift-version 5 -parse-as-library \
-    -target "$(uname -m)-apple-macos14.2" \
-    main.swift -o "$APP/Contents/MacOS/EchoSync"
+# Universal binary: runs natively on Apple Silicon and Intel Macs.
+# Pass --native to build only for this Mac (faster).
+ARCHS=(arm64 x86_64)
+[[ "${1:-}" == "--native" ]] && ARCHS=("$(uname -m)")
+BUILD=$(mktemp -d)
+for arch in "${ARCHS[@]}"; do
+    swiftc -O -swift-version 5 -parse-as-library \
+        -target "$arch-apple-macos14.2" \
+        main.swift -o "$BUILD/EchoSync-$arch"
+done
+lipo -create "$BUILD"/EchoSync-* -output "$APP/Contents/MacOS/EchoSync"
+rm -rf "$BUILD"
 
 codesign --force --sign - "$APP"
 echo "Built $(pwd)/$APP"

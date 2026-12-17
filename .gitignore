@@ -1,3 +1,5 @@
 EchoSync.app/
 .DS_Store
 *.swp
+__pycache__/
+*.pyc

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bluetooth Lag Sync
+Comment=Keep built-in and Bluetooth speakers playing in sync
+Exec=bluetooth-lag-sync
+Icon=audio-speakers
+Categories=AudioVideo;Audio;Utility;
+Terminal=false
