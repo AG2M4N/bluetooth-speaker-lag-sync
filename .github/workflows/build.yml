@@ -87,12 +87,12 @@ jobs:
           Copy-Item dist\BluetoothLagSync.exe BluetoothLagSync-Windows.exe
       - name: Screenshot
         shell: pwsh
+        continue-on-error: true   # nice to have; never blocks a build or release
         run: |
           Add-Type -AssemblyName System.Drawing
           Add-Type @"
           using System; using System.Runtime.InteropServices;
           public class Win {
-            [DllImport("user32.dll")] public static extern IntPtr FindWindow(string c, string t);
             [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
             [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -100,27 +100,48 @@ jobs:
           }
           "@
           [Win]::SetProcessDPIAware() | Out-Null
-          $p = Start-Process dist\BluetoothLagSync.exe -ArgumentList "--demo","--theme","dark" -PassThru
-          Start-Sleep 10
-          $h = [Win]::FindWindow($null, "Bluetooth Lag Sync")
-          if ($h -eq [IntPtr]::Zero) { throw "window not found" }
+          $py = (Get-Command python).Source
+          $p = Start-Process $py -ArgumentList "app\bluetooth_lag_sync.py","--demo","--theme","dark" -PassThru `
+                 -RedirectStandardError err.txt -RedirectStandardOutput out.txt
+          $h = [IntPtr]::Zero
+          for ($i = 0; $i -lt 40 -and $h -eq [IntPtr]::Zero; $i++) {
+            Start-Sleep -Milliseconds 500
+            if ($p.HasExited) { break }
+            $p.Refresh(); $h = $p.MainWindowHandle
+          }
+          if ($h -eq [IntPtr]::Zero) {
+            Write-Host "No window. Exited: $($p.HasExited) Code: $($p.ExitCode)"
+            Get-Content err.txt, out.txt -ErrorAction SilentlyContinue
+            throw "window not found"
+          }
           [Win]::SetForegroundWindow($h) | Out-Null
-          Start-Sleep 2
+          Start-Sleep 3
           $r = New-Object Win+RECT
           [Win]::GetWindowRect($h, [ref]$r) | Out-Null
+          Write-Host "Window: $($r.Left),$($r.Top) - $($r.Right),$($r.Bottom)"
           $bmp = New-Object System.Drawing.Bitmap ($r.Right - $r.Left), ($r.Bottom - $r.Top)
           $g = [System.Drawing.Graphics]::FromImage($bmp)
           $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
-          $bmp.Save("windows-dark.png")
+          $bmp.Save("$PWD\windows-dark.png")
           Stop-Process -Id $p.Id -Force
+      - name: Check the window opens from the .exe
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\BluetoothLagSync.exe -ArgumentList "--demo" -PassThru
+          Start-Sleep 12
+          if ($p.HasExited) { throw "the .exe window closed by itself (exit code $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "The .exe window stayed open."
       - uses: actions/upload-artifact@v7
         with:
           name: BluetoothLagSync-Windows
           path: BluetoothLagSync-Windows.exe
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: windows-screenshot
           path: windows-dark.png
+          if-no-files-found: ignore
 
   screenshots:
     name: Linux screenshots
