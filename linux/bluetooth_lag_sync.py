@@ -606,7 +606,7 @@ def gui(cfg, path, demo=False):
                                  fill=mix(self["bg"], P["accent"], 0.35 * self.glow))
             r = self.r
             self.create_oval(x - r, y - r + 1, x + r, y + r + 1, fill=mix(self["bg"], "#000000", 0.5), outline="")
-            self.create_oval(x - r, y - r, x + r, y + r, fill=P["knob"], outline="")
+            self.create_oval(x - r, y - r, x + r, y + r, fill=P["knob"], outline=mix(P["knob"], P["border_hi"], 0.9))
 
         def _press(self, e):
             self.dragging = True
@@ -652,7 +652,7 @@ def gui(cfg, path, demo=False):
             rrect(self, 1, 1, 37, 21, 10, fill=mix(P["track"], P["accent"], self.pos), outline="")
             x = 11 + 16 * self.pos
             self.create_oval(x - 8, 4, x + 8, 20, fill=mix(self["bg"], "#000000", 0.4), outline="")
-            self.create_oval(x - 8, 3, x + 8, 19, fill=P["knob"], outline="")
+            self.create_oval(x - 8, 3, x + 8, 19, fill=P["knob"], outline=mix(P["knob"], P["border_hi"], 0.5))
 
         def _click(self, _):
             if not self.enabled:
@@ -1200,7 +1200,7 @@ def gui(cfg, path, demo=False):
             totals = [l + d for _, l, d in rows]
             total = max(max(totals), 1)
             in_sync = max(totals) - min(totals) < 3
-            x0, w = 0, W - 26
+            x0, w = 2, W - 34
             cv.configure(height=30 + 36 * len(rows) + 20)
             cv.create_text(x0, 9, text="TIMING", anchor="w", fill=P["muted"], font=F["tiny"])
             cv.create_text(x0 + w, 9, anchor="e", font=F["small"],
