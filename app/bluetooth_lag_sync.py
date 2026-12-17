@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Bluetooth Lag Sync for Linux: play your computer's sound on several speakers at
-once (built-in, Bluetooth, USB, HDMI) and keep them in sync.
+Bluetooth Lag Sync for Linux and Windows: play your computer's sound on several
+speakers at once (built-in, Bluetooth, USB, HDMI) and keep them in sync.
 
-How it works (PipeWire):
+How it works on Linux (PipeWire):
   * A virtual sink "Bluetooth-Lag-Sync" becomes the default output, so apps play into it.
   * For every selected speaker, a pw-loopback copies the virtual sink's audio to
     that speaker with its own delay. PipeWire handles clock drift between devices.
@@ -11,7 +11,12 @@ How it works (PipeWire):
   * Auto-match plays a chirp through pairs of speakers and listens with the mic to
     measure how far apart they are.
 
-Requirements: PipeWire with pipewire-pulse, pactl/parec/paplay (pulseaudio-utils),
+How it works on Windows (WASAPI):
+  * The slowest speaker (usually Bluetooth) stays the default output and plays normally.
+  * Its sound is captured (loopback) and copied to every other speaker, each with a delay.
+
+Requirements (Windows): numpy and soundcard (pip install numpy soundcard).
+Requirements (Linux): PipeWire with pipewire-pulse, pactl/parec/paplay (pulseaudio-utils),
 pw-loopback (pipewire-bin), python3-numpy, and python3-tk for the window.
 
 Usage:
@@ -140,14 +145,18 @@ def align(lags: dict) -> dict:
     return {k: float(round(slowest - v)) for k, v in lags.items()}
 
 
-def write_chirp_wav(path, rate: int = RATE, lead: float = 0.6, tail: float = 1.6):
+def chirp_signal(rate: int = RATE, lead: float = 0.6, tail: float = 1.6):
     """Lead-in + chirp + tail. Faint noise keeps Bluetooth links from idling."""
     rng = np.random.default_rng(1)
-    pcm = np.concatenate([
+    return np.concatenate([
         rng.uniform(-5e-4, 5e-4, int(lead * rate)),
         chirp(rate) * 0.9,
         rng.uniform(-5e-4, 5e-4, int(tail * rate)),
-    ])
+    ]).astype(np.float32)
+
+
+def write_chirp_wav(path, rate: int = RATE, lead: float = 0.6, tail: float = 1.6):
+    pcm = chirp_signal(rate, lead, tail)
     data = (np.clip(pcm, -1, 1) * 32767).astype("<i2").tobytes()
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
@@ -326,6 +335,22 @@ class Engine:
                         self.loops.pop(sink)
                         raise SyncError(f"Couldn't route audio to {sink}: {err or 'pw-loopback exited'}")
 
+    reference = None      # every speaker is routed (no speaker plays directly)
+    has_master = True
+
+    def set_speaker_volume(self, sink, pct):
+        set_volume(sink, pct)
+
+    def set_master(self, pct):
+        if self.running:
+            set_volume(VSINK, pct)
+
+    def healthy(self) -> bool:
+        return all(p.poll() is None for _, p in self.loops.values())
+
+    def auto_match(self, names, mic, progress=print):
+        return auto_match(self, names, mic, progress)
+
     def stop(self):
         with self.lock:
             for _, p in self.loops.values():
@@ -338,12 +363,13 @@ class Engine:
                 self.module = None
 
 
-class DemoEngine(Engine):
+class DemoEngine:
     """Does nothing; used by --demo to try the window without touching audio."""
 
     def __init__(self):
-        super().__init__()
         self._on = False
+        self.reference = DEMO_REFERENCE
+        self.has_master = not IS_WINDOWS
 
     @property
     def running(self) -> bool:
@@ -351,6 +377,19 @@ class DemoEngine(Engine):
 
     def set_routes(self, routes):
         self._on = True
+
+    def set_speaker_volume(self, *_):
+        pass
+
+    def set_master(self, *_):
+        pass
+
+    def healthy(self):
+        return True
+
+    def auto_match(self, names, mic, progress=print):
+        time.sleep(1)
+        return {n: (212.0 if n == (self.reference or names[-1]) else 0.0) for n in names}
 
     def stop(self):
         self._on = False
@@ -424,9 +463,310 @@ def auto_match(engine: Engine, speakers: list, mic: str, progress=print) -> dict
     return {k: float(round(v - fastest)) for k, v in lags.items()}
 
 
+# ───────────────────────────── Windows (WASAPI) ─────────────────────────────
+#
+# Windows has no built-in virtual speaker, so the slowest speaker (usually the
+# Bluetooth one) stays the Windows default output and plays normally. We capture
+# what it plays (WASAPI loopback) and send a delayed copy to every other speaker.
+
+BLOCK = 480            # 10 ms at 48 kHz
+HEADROOM = 2 * BLOCK   # always keep 20 ms queued so thread timing hiccups never cause dropouts
+
+
+class DelayLine:
+    """
+    Buffer between the capture and one speaker. It keeps `target` frames queued so
+    the speaker plays that much later. Clock drift between devices is absorbed by
+    gently dropping or repeating single samples, which is inaudible.
+    """
+
+    def __init__(self, channels: int = 2, block: int = BLOCK):
+        self.channels, self.block = channels, block
+        self.buf = np.zeros((0, channels), np.float32)
+        self.lock = threading.Lock()
+        self.target = 0
+        self.avg = 0.0            # smoothed queue error, in frames
+        self.filling = True       # wait until the queue holds the full delay
+        self.big = int(0.06 * RATE)
+
+    def set_delay_ms(self, ms: float):
+        self.target = int(max(0.0, ms) / 1000 * RATE) + HEADROOM
+
+    def push(self, frames):
+        with self.lock:
+            self.buf = np.concatenate([self.buf, np.asarray(frames, np.float32).reshape(-1, self.channels)])
+            cap = self.target + RATE
+            if len(self.buf) > cap:
+                self.buf = self.buf[-cap:]
+
+    def pull(self, n: int):
+        with self.lock:
+            excess = len(self.buf) - n - self.target
+            if len(self.buf) < n:          # ran dry: play silence and refill
+                self.filling = True
+                return np.zeros((n, self.channels), np.float32)
+            if self.filling or excess < -self.big:
+                if excess < 0:
+                    self.filling = True
+                    return np.zeros((n, self.channels), np.float32)
+                self.filling = False
+                self.avg = 0.0
+            if excess > self.big:                      # delay shrank: jump straight to it
+                self.buf = self.buf[excess:]
+                excess, self.avg = 0, 0.0
+            self.avg = 0.97 * self.avg + 0.03 * excess
+            adj = int(max(-n // 20, min(n // 20, self.avg / 16))) if abs(self.avg) > 48 else 0
+            take = max(1, min(len(self.buf), n + adj))
+            out, self.buf = self.buf[:take], self.buf[take:]
+        if take != n:  # stretch or squeeze by a few samples
+            out = out[np.linspace(0, take - 1, n).round().astype(int)]
+        return out
+
+
+def _import_soundcard():
+    try:
+        import soundcard
+        return soundcard
+    except Exception as e:  # ImportError, or a COM error when no audio service is running
+        raise SyncError(f"Couldn't load the 'soundcard' audio library ({e}). Install it with: pip install soundcard")
+
+
+def _guess_bus(name: str) -> str:
+    n = name.lower()
+    if any(k in n for k in ("bluetooth", "hands-free", "echo", "airpods", "buds", "headset (", " bt")):
+        return "bluetooth"
+    if any(k in n for k in ("hdmi", "nvidia", "displayport", "amd high definition", "intel(r) display")):
+        return "hdmi"
+    if "usb" in n:
+        return "usb"
+    if any(k in n for k in ("realtek", "conexant", "cirrus", "smart sound", "speakers (", "high definition audio")):
+        return "pci"
+    return ""
+
+
+class WinEngine:
+    """Copies the default speaker's sound to the other speakers, each with its own delay."""
+
+    has_master = False
+
+    def __init__(self, sc=None):
+        self.sc = sc or _import_soundcard()
+        self.lock = threading.RLock()
+        self.routes = {}
+        self.gains = {}
+        self.threads = []
+        self.stop_evt = None
+        self.error = None
+        default = self.sc.default_speaker()
+        self.reference = default.id if default else None
+        atexit.register(self.stop)
+
+    @property
+    def running(self) -> bool:
+        return self.stop_evt is not None
+
+    def healthy(self) -> bool:
+        return self.error is None
+
+    def _speaker(self, sid):
+        for s in self.sc.all_speakers():
+            if s.id == sid:
+                return s
+        raise SyncError(f"Speaker not found: {sid}")
+
+    def _thread(self, fn):
+        def wrapped():
+            try:
+                fn()
+            except Exception as e:  # e.g. a speaker was unplugged
+                self.error = str(e) or type(e).__name__
+        t = threading.Thread(target=wrapped, daemon=True)
+        t.start()
+        self.threads.append(t)
+
+    def _start_capture(self):
+        default = self.sc.default_speaker()
+        if default is None:
+            raise SyncError("No default speaker. Pick one in Windows sound settings.")
+        self.reference = default.id
+        self.error = None
+        stop = self.stop_evt = threading.Event()
+        loop = self.sc.get_microphone(id=str(default.id), include_loopback=True)
+
+        def keepalive():
+            # A silent stream keeps loopback data flowing even when nothing is playing.
+            with default.player(samplerate=RATE, channels=2, blocksize=BLOCK) as p:
+                z = np.zeros((BLOCK, 2), np.float32)
+                while not stop.is_set():
+                    p.play(z)
+
+        def capture():
+            with loop.recorder(samplerate=RATE, channels=2, blocksize=BLOCK) as rec:
+                while not stop.is_set():
+                    data = rec.record(numframes=BLOCK)
+                    with self.lock:
+                        lines = [r["line"] for r in self.routes.values()]
+                    for line in lines:
+                        line.push(data)
+
+        self._thread(keepalive)
+        self._thread(capture)
+
+    def _start_route(self, sid, delay_ms):
+        spk = self._speaker(sid)
+        line = DelayLine()
+        line.set_delay_ms(delay_ms)
+        route = {"line": line, "stop": threading.Event(), "gain": self.gains.get(sid, 1.0)}
+        global_stop = self.stop_evt
+
+        def play():
+            with spk.player(samplerate=RATE, channels=2, blocksize=BLOCK) as p:
+                while not route["stop"].is_set() and not global_stop.is_set():
+                    p.play(line.pull(BLOCK) * route["gain"])
+
+        self.routes[sid] = route
+        self._thread(play)
+
+    def set_routes(self, routes: dict):
+        with self.lock:
+            if not self.running:
+                self._start_capture()
+            routes = {k: v for k, v in routes.items() if k != self.reference}
+            for sid in list(self.routes):
+                if sid not in routes:
+                    self.routes.pop(sid)["stop"].set()
+            for sid, d in routes.items():
+                if sid in self.routes:
+                    self.routes[sid]["line"].set_delay_ms(min(MAX_DELAY_MS, d))
+                else:
+                    self._start_route(sid, min(MAX_DELAY_MS, d))
+        time.sleep(0.3)
+        if self.error:
+            err = self.error
+            self.stop()
+            raise SyncError(f"Audio stopped: {err}")
+
+    def set_speaker_volume(self, sid, pct):
+        self.gains[sid] = max(0.0, pct) / 100
+        with self.lock:
+            if sid in self.routes:
+                self.routes[sid]["gain"] = self.gains[sid]
+
+    def set_master(self, pct):
+        pass  # the default speaker follows the Windows volume
+
+    def stop(self):
+        with self.lock:
+            if self.stop_evt:
+                self.stop_evt.set()
+            for r in self.routes.values():
+                r["stop"].set()
+            self.routes.clear()
+            threads, self.threads = self.threads, []
+            self.stop_evt = None
+        for t in threads:
+            t.join(1)
+
+    def record_chirp(self, mic_id, pcm):
+        """Plays the chirp on the default speaker and returns what the mic heard."""
+        mic = self.sc.get_microphone(id=mic_id)
+        n = len(pcm) + int(0.8 * RATE)
+        out = {}
+
+        def rec():
+            out["x"] = mic.record(samplerate=RATE, numframes=n, channels=1)
+        t = threading.Thread(target=rec, daemon=True)
+        t.start()
+        time.sleep(0.3)
+        self.sc.default_speaker().play(np.column_stack([pcm, pcm]).astype(np.float32), samplerate=RATE)
+        t.join(10)
+        x = out.get("x")
+        return np.zeros(1, np.float32) if x is None else np.asarray(x, np.float32).reshape(len(x), -1)[:, 0]
+
+    def auto_match(self, names, mic, progress=print):
+        """
+        The default speaker plays directly. For each other speaker we delay its copy
+        by several known shifts; the gap the mic hears is |D - shift|, where D is the
+        delay that lines it up with the default speaker.
+        """
+        ref = self.reference
+        targets = [n for n in names if n != ref]
+        if not targets:
+            raise SyncError("Turn on at least one speaker besides the default output")
+        pcm = chirp_signal()
+        total = len(SHIFTS_MS) * REPEATS
+        need = {}
+        for t in targets:
+            trials = []
+            for shift in SHIFTS_MS:
+                self.set_routes({t: shift})
+                time.sleep(0.8)
+                for _ in range(REPEATS):
+                    progress(f"Listening to {t}… ({len(trials) + 1}/{total})")
+                    trials.append((shift, measure_gap(self.record_chirp(mic, pcm))))
+            d = solve_offset(trials)
+            if d is None:
+                raise SyncError(f"Couldn't clearly hear both speakers. Pause music, turn them up, keep the room "
+                                f"quiet, and try again.")
+            if d < -5:
+                raise SyncError(f"That speaker is slower than the default output. Make the slowest speaker "
+                                f"(usually Bluetooth) the Windows default output, then try again.")
+            need[t] = max(0.0, d)
+        top = max(need.values())
+        lags = {ref: top, **{t: top - d for t, d in need.items()}}
+        low = min(lags.values())
+        return {k: float(round(v - low)) for k, v in lags.items()}
+
+
+def win_speakers():
+    sc = _import_soundcard()
+    return [Speaker(s.id, s.name, _guess_bus(s.name)) for s in sc.all_speakers()]
+
+
+def win_mics():
+    sc = _import_soundcard()
+    return [(m.id, m.name) for m in sc.all_microphones()]
+
+
+def win_default_mic():
+    m = _import_soundcard().default_microphone()
+    return m.id if m else None
+
+
+def win_check():
+    sc = _import_soundcard()
+    if sc.default_speaker() is None:
+        raise SyncError("No speakers found. Pick a default output in Windows sound settings.")
+
+
+# ───────────────────────────── platform glue ─────────────────────────────
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+def list_speakers():
+    return win_speakers() if IS_WINDOWS else list_sinks()
+
+
+def default_mic():
+    return win_default_mic() if IS_WINDOWS else default_source()
+
+
+def make_engine(demo: bool = False):
+    if demo:
+        return DemoEngine()
+    return WinEngine() if IS_WINDOWS else Engine()
+
+
+def check_platform():
+    win_check() if IS_WINDOWS else check_requirements()
+
+
 # ───────────────────────────── settings ─────────────────────────────
 
 def default_config_path() -> Path:
+    if sys.platform == "win32":
+        return Path(os.environ.get("APPDATA") or Path.home()) / "BluetoothLagSync" / "config.json"
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return base / APP / "config.json"
 
@@ -465,21 +805,30 @@ def ordered(speakers):
 
 # ───────────────────────────── window (Tk) ─────────────────────────────
 
-DEMO_SPEAKERS = [Speaker("alsa_output.pci-0000_00_1f.3.analog-stereo", "Built-in Audio", "pci"),
-                 Speaker("bluez_output.08_6A_E5_0A_4C_81.1", "Echo Dot-2HA", "bluetooth")]
+if sys.platform == "win32":
+    DEMO_SPEAKERS = [Speaker("{0.0.0.00000000}.{realtek}", "Speakers (Realtek(R) Audio)", "pci"),
+                     Speaker("{0.0.0.00000000}.{echo}", "Headphones (Echo Dot-2HA)", "bluetooth")]
+    DEMO_REFERENCE = DEMO_SPEAKERS[1].name
+else:
+    DEMO_SPEAKERS = [Speaker("alsa_output.pci-0000_00_1f.3.analog-stereo", "Built-in Audio", "pci"),
+                     Speaker("bluez_output.08_6A_E5_0A_4C_81.1", "Echo Dot-2HA", "bluetooth")]
+    DEMO_REFERENCE = None
 
-# Black background with soft, muted colours (same palette as the Mac app).
+# Near-black with a hint of green, thin borders, GitHub-style green accents
+# (same palette as the Mac app).
 THEMES = {
-    "dark": dict(bg="#000000", card="#0f0f10", card_hi="#161618", border="#1e1e22", border_hi="#2c2c31",
-                 text="#ededef", muted="#8b8b92", track="#26262b", knob="#f5f5f6",
-                 accent="#b4a7ff", accent_hi="#c8bfff", on_accent="#0c0c0d",
-                 ok="#7ee0b5", warn="#f5c07a", danger="#f28b82", danger_hi="#f6a59e",
-                 button="#141416", button_hi="#1d1d21", soft="#151517", lagbar="#525258"),
-    "light": dict(bg="#f6f6f8", card="#ffffff", card_hi="#fbfbfc", border="#e6e6ea", border_hi="#d3d3da",
-                  text="#17171a", muted="#6e6e76", track="#e1e1e6", knob="#ffffff",
-                  accent="#8b7cf6", accent_hi="#7a6af0", on_accent="#ffffff",
-                  ok="#1f9d6b", warn="#c27a12", danger="#e0675f", danger_hi="#d2554d",
-                  button="#f1f1f4", button_hi="#e8e8ed", soft="#f3f3f6", lagbar="#b9b9c2"),
+    "dark": dict(bg="#0b0f0d", card="#111614", card_hi="#151b18", border="#232b27", border_hi="#34403a",
+                 text="#e6edf3", muted="#8b949e", track="#232b27", knob="#f0f3f6",
+                 accent="#3fb950", accent_hi="#56d364",
+                 primary="#238636", primary_hi="#2ea043", on_primary="#ffffff",
+                 ok="#3fb950", warn="#d29922", danger="#da3633", danger_hi="#f85149",
+                 button="#161b19", button_hi="#1c2320", soft="#0f1412", lagbar="#3a443f"),
+    "light": dict(bg="#ffffff", card="#f6f8fa", card_hi="#f1f4f7", border="#d0d7de", border_hi="#afb8c1",
+                  text="#1f2328", muted="#656d76", track="#d8dee4", knob="#ffffff",
+                  accent="#1a7f37", accent_hi="#116329",
+                  primary="#1f883d", primary_hi="#1a7f37", on_primary="#ffffff",
+                  ok="#1a7f37", warn="#9a6700", danger="#cf222e", danger_hi="#a40e26",
+                  button="#f6f8fa", button_hi="#eef1f4", soft="#eaeef2", lagbar="#afb8c1"),
 }
 
 
@@ -528,10 +877,12 @@ def gui(cfg, path, demo=False):
     root = tk.Tk()
     root.withdraw()
     families = set(tkfont.families(root))
-    FAM = next((f for f in ("Inter", "SF Pro Text", "Cantarell", "Ubuntu", "Noto Sans", "DejaVu Sans",
+    FAM = next((f for f in ("Inter", "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Cantarell", "Ubuntu", "Noto Sans", "DejaVu Sans",
                             "Helvetica Neue", "Helvetica") if f in families), "TkDefaultFont")
+    MONO = next((f for f in ("JetBrains Mono", "SF Mono", "Cascadia Mono", "Consolas", "DejaVu Sans Mono",
+                             "Menlo", "Courier New") if f in families), "TkFixedFont")
     F = {"title": (FAM, 14, "bold"), "name": (FAM, 11, "bold"), "body": (FAM, 10), "small": (FAM, 9),
-         "tiny": (FAM, 8, "bold"), "value": (FAM, 10, "bold"), "button": (FAM, 10, "bold")}
+         "tiny": (MONO, 8, "bold"), "label": (MONO, 9), "value": (FAM, 10, "bold"), "button": (FAM, 10, "bold")}
     W = 380  # content width
 
     def rrect(cv, x1, y1, x2, y2, r, **kw):
@@ -649,7 +1000,7 @@ def gui(cfg, path, demo=False):
         def draw(self):
             self.delete("all")
             P = self.P
-            rrect(self, 1, 1, 37, 21, 10, fill=mix(P["track"], P["accent"], self.pos), outline="")
+            rrect(self, 1, 1, 37, 21, 10, fill=mix(P["track"], P["primary"], self.pos), outline="")
             x = 11 + 16 * self.pos
             self.create_oval(x - 8, 4, x + 8, 20, fill=mix(self["bg"], "#000000", 0.4), outline="")
             self.create_oval(x - 8, 3, x + 8, 19, fill=P["knob"], outline=mix(P["knob"], P["border_hi"], 0.5))
@@ -718,9 +1069,9 @@ def gui(cfg, path, demo=False):
             w = self.winfo_width() if self.winfo_width() > 1 else int(self["width"])
             hh = int(self["height"])
             base, hover, fg, outline = {
-                "primary": (P["accent"], P["accent_hi"], P["on_accent"], ""),
-                "danger": (P["danger"], P["danger_hi"], P["on_accent"], ""),
-                "secondary": (P["button"], P["button_hi"], P["text"], P["border"]),
+                "primary": (P["primary"], P["primary_hi"], P["on_primary"], ""),
+                "danger": (P["danger"], P["danger_hi"], P["on_primary"], ""),
+                "secondary": (P["button"], P["button_hi"], P["text"], mix(P["border"], P["border_hi"], h)),
                 "icon": (bg, P["button_hi"], mix(P["muted"], P["text"], h), ""),
             }[self.kind]
             fill = mix(base, hover, h)
@@ -731,8 +1082,7 @@ def gui(cfg, path, demo=False):
                 if self.kind in ("primary", "danger"):
                     fill = mix(base, bg, 0.6)
             inset = 1.5 if self.pressed and self.enabled else 1
-            rrect(self, inset, inset, w - inset, hh - inset, hh / 2 if self.kind == "icon" else 12,
-                  fill=fill, outline=outline)
+            rrect(self, inset, inset, w - inset, hh - inset, 6, fill=fill, outline=outline)
             self.create_text(w / 2, hh / 2, text=self.text, fill=fg, font=self.font)
 
     class Pill(tk.Canvas):
@@ -766,7 +1116,7 @@ def gui(cfg, path, demo=False):
             self.delete("all")
             P, w = self.P, int(self["width"])
             fill = mix(self["bg"], self.color, 0.12)
-            rrect(self, 1, 1, w - 1, 23, 11, fill=fill, outline=mix(self["bg"], self.color, 0.25))
+            rrect(self, 1, 1, w - 1, 23, 6, fill=fill, outline=mix(self["bg"], self.color, 0.35))
             cx, cy = 14, 12
             if self.pulsing:
                 r = 3 + 6 * self.phase
@@ -778,7 +1128,7 @@ def gui(cfg, path, demo=False):
     class Card(tk.Canvas, Animated):
         """Rounded card. Put widgets in .inner; the border brightens on hover."""
 
-        def __init__(self, master, P, pad=12, radius=16):
+        def __init__(self, master, P, pad=12, radius=8):
             super().__init__(master, bg=P["bg"], highlightthickness=0, bd=0, height=40)
             self.P, self.pad, self.radius, self.h = P, pad, radius, 0.0
             self.inner = tk.Frame(self, bg=P["card"])
@@ -823,15 +1173,15 @@ def gui(cfg, path, demo=False):
     def badge(master, P, text, bg):
         w = tkfont.Font(root, font=F["tiny"]).measure(text) + 16
         cv = tk.Canvas(master, width=w, height=20, bg=bg, highlightthickness=0, bd=0)
-        rrect(cv, 1, 1, w - 1, 19, 9, fill=mix(bg, P["accent"], 0.14), outline="")
+        rrect(cv, 1, 1, w - 1, 19, 5, fill=mix(bg, P["accent"], 0.1), outline=mix(bg, P["accent"], 0.4))
         cv.create_text(w / 2, 10, text=text, fill=P["accent"], font=F["tiny"])
         return cv
 
     def icon_tile(master, P, kind, bg, on=True, size=32):
         """Rounded tile with a little line-drawn speaker / laptop icon."""
         cv = tk.Canvas(master, width=size, height=size, bg=bg, highlightthickness=0, bd=0)
-        col = P["accent"] if on else P["muted"]
-        rrect(cv, 0, 0, size, size, 10, fill=mix(bg, col, 0.14 if on else 0.08), outline="")
+        col = (P["accent"] if kind == "logo" else P["text"]) if on else P["muted"]
+        rrect(cv, 1, 1, size - 1, size - 1, 6, fill=P["bg"], outline=P["border"])
         c = size / 2
         if kind == "laptop":
             rrect(cv, c - 7, c - 6, c + 7, c + 3, 2, fill="", outline=col, width=1.6)
@@ -851,7 +1201,8 @@ def gui(cfg, path, demo=False):
 
     class App:
         def __init__(self):
-            self.engine = DemoEngine() if demo else Engine()
+            self.engine = make_engine(demo)
+            self.ref = self.engine.reference
             self.events = queue.Queue()
             self.pending = None
             self.matching = False
@@ -899,6 +1250,8 @@ def gui(cfg, path, demo=False):
             Button(head, P, "☀" if dark else "☾", self.toggle_theme, P["bg"], kind="icon", height=30, width=30,
                    font=(FAM, 12)).pack(side="right", padx=(0, 2))
 
+            tk.Label(m, text="SPEAKERS", font=F["label"], bg=P["bg"], fg=P["muted"], anchor="w").pack(
+                fill="x", pady=(0, 2))
             self.rows.clear()
             for sp in self.speakers:
                 self.card(m, sp, speaker_settings(cfg, sp))
@@ -913,14 +1266,20 @@ def gui(cfg, path, demo=False):
             self.timing.pack()
             self.timing_progress = 0.0
 
+            if self.ref:
+                tk.Label(m, text="The default output plays directly. Make your slowest speaker (usually Bluetooth) "
+                                 "the default in Windows sound settings.", font=F["small"], bg=P["bg"],
+                         fg=P["muted"], wraplength=W, justify="left", anchor="w").pack(fill="x", pady=(6, 0))
             self.vol_row = vol = tk.Frame(m, bg=P["bg"])
-            vol.pack(fill="x", pady=(12, 8))
-            tk.Label(vol, text="🔈", font=F["small"], bg=P["bg"], fg=P["muted"]).pack(side="left")
-            self.master_slider = Slider(vol, P, 0, 100, cfg.get("master", 80), self.on_master, P["bg"], width=280)
-            self.master_slider.pack(side="left", fill="x", expand=True, padx=8)
-            self.master_val = tk.Label(vol, text=f"{int(cfg.get('master', 80))}%", font=F["small"], bg=P["bg"],
-                                       fg=P["muted"], width=4, anchor="e")
-            self.master_val.pack(side="left")
+            vol.pack(fill="x", pady=(12, 8) if self.engine.has_master else (6, 6))
+            if self.engine.has_master:
+                tk.Label(vol, text="🔈", font=F["small"], bg=P["bg"], fg=P["muted"]).pack(side="left")
+                self.master_slider = Slider(vol, P, 0, 100, cfg.get("master", 80), self.on_master, P["bg"],
+                                            width=280)
+                self.master_slider.pack(side="left", fill="x", expand=True, padx=8)
+                self.master_val = tk.Label(vol, text=f"{int(cfg.get('master', 80))}%", font=F["small"],
+                                           bg=P["bg"], fg=P["muted"], width=4, anchor="e")
+                self.master_val.pack(side="left")
 
             btns = tk.Frame(m, bg=P["bg"])
             btns.pack(fill="x", pady=(4, 2))
@@ -937,10 +1296,11 @@ def gui(cfg, path, demo=False):
             tk.Frame(m, bg=P["border"], height=1).pack(fill="x", pady=(12, 8))
             foot = tk.Frame(m, bg=P["bg"])
             foot.pack(fill="x")
-            tk.Label(foot, text=f"v{VERSION}", font=F["small"], bg=P["bg"], fg=mix(P["muted"], P["bg"], 0.4)).pack(
+            tk.Label(foot, text=f"v{VERSION}", font=F["label"], bg=P["bg"], fg=mix(P["muted"], P["bg"], 0.3)).pack(
                 side="left")
-            tk.Label(foot, text="Pause music before Auto-match", font=F["small"], bg=P["bg"], fg=P["muted"]).pack(
-                side="right")
+            tk.Label(foot, text="›", font=(FAM, 11, "bold"), bg=P["bg"], fg=P["accent"]).pack(side="right")
+            tk.Label(foot, text="Pause music before Auto-match", font=F["small"], bg=P["bg"], fg=P["text"]).pack(
+                side="right", padx=(0, 4))
             self.update_state()
 
         def card(self, parent, sp, s):
@@ -957,8 +1317,12 @@ def gui(cfg, path, demo=False):
                      fg=P["text"] if s["enabled"] else P["muted"], anchor="w").pack(fill="x")
             lag = tk.Label(names, text="", font=F["small"], bg=P["card"], fg=P["muted"], anchor="w")
             lag.pack(fill="x")
+            is_ref = sp.name == self.ref
             sw = Switch(top, P, s["enabled"], lambda on: self.on_enable(sp, on), P["card"])
-            sw.pack(side="right")
+            if is_ref:
+                badge(top, P, "DEFAULT", P["card"]).pack(side="right")
+            else:
+                sw.pack(side="right")
             slow = badge(top, P, "SLOWEST", P["card"])
 
             body = tk.Frame(c, bg=P["card"])
@@ -984,7 +1348,7 @@ def gui(cfg, path, demo=False):
             vol.pack(side="left", fill="x", expand=True, padx=(2, 6))
             vval = tk.Label(vol_row, text="", font=F["small"], bg=P["card"], fg=P["muted"], width=5, anchor="e")
             vval.pack(side="left")
-            if s["enabled"]:
+            if s["enabled"] and not is_ref:
                 body.pack(fill="x")
             self.rows[sp.name] = dict(lag=lag, delay=delay, dval=dval, vval=vval, slow=slow, switch=sw)
 
@@ -1029,12 +1393,14 @@ def gui(cfg, path, demo=False):
 
         def load_speakers(self):
             try:
-                self.speakers = ordered(DEMO_SPEAKERS if demo else list_sinks())
+                self.speakers = ordered(DEMO_SPEAKERS if demo else list_speakers())
             except SyncError as e:
                 self.status_text = str(e)
                 self.speakers = []
             for sp in self.speakers:
                 speaker_settings(cfg, sp)
+                if sp.name == self.ref:
+                    cfg["speakers"][sp.name]["enabled"] = True   # the default output always plays
             self.save()
 
         def refresh(self):
@@ -1071,15 +1437,14 @@ def gui(cfg, path, demo=False):
             cfg["speakers"][sp.name]["volume"] = int(round(v))
             self.update_state()
             self.save()
-            if not demo:
-                set_volume(sp.name, v)
+            self.engine.set_speaker_volume(sp.name, v)
 
         def on_master(self, v):
             cfg["master"] = int(round(v))
-            self.master_val.configure(text=f"{cfg['master']}%")
+            if hasattr(self, "master_val"):
+                self.master_val.configure(text=f"{cfg['master']}%")
             self.save()
-            if self.engine.running and not demo:
-                set_volume(VSINK, cfg["master"])
+            self.engine.set_master(cfg["master"])
 
         def schedule_routes(self):
             if self.pending:
@@ -1100,8 +1465,9 @@ def gui(cfg, path, demo=False):
 
             def start():
                 self.engine.set_routes(r)
-                if not demo:
-                    set_volume(VSINK, cfg["master"])
+                self.engine.set_master(cfg["master"])
+                for name in r:
+                    self.engine.set_speaker_volume(name, cfg["speakers"][name]["volume"])
                 return len(r)
             self.bg(start, lambda n: (self.set_status(f"Playing on {n} speaker{'s' * (n != 1)}"), self.update_state()))
 
@@ -1110,7 +1476,7 @@ def gui(cfg, path, demo=False):
             if len(names) < 2:
                 self.set_status("Turn on at least two speakers to match")
                 return
-            mic = None if demo else default_source()
+            mic = None if demo else default_mic()
             if not demo and not mic:
                 self.set_status("No microphone found")
                 return
@@ -1120,11 +1486,7 @@ def gui(cfg, path, demo=False):
             self.update_state()
 
             def work():
-                if demo:
-                    time.sleep(1)
-                    lags = {n: (0.0 if i == 0 else 212.0) for i, n in enumerate(names)}
-                else:
-                    lags = auto_match(self.engine, names, mic, progress=lambda msg: self.events.put(("status", msg)))
+                lags = self.engine.auto_match(names, mic, progress=lambda msg: self.events.put(("status", msg)))
                 for n, d in align(lags).items():
                     cfg["speakers"][n]["lag_ms"] = lags[n]
                     cfg["speakers"][n]["delay_ms"] = d
@@ -1169,8 +1531,13 @@ def gui(cfg, path, demo=False):
                 r["switch"].enabled = not self.matching
                 r["dval"].configure(text=f"{int(s['delay_ms'])} ms")
                 r["vval"].configure(text=f"{int(s['volume'])}%")
-                r["lag"].configure(text=f"Lag +{int(s['lag_ms'])} ms" if s["enabled"] and s["lag_ms"] is not None
-                                   else ("Off" if not s["enabled"] else sp.kind))
+                if sp.name == self.ref:
+                    text = "Default output · plays directly"
+                elif s["enabled"] and s["lag_ms"] is not None:
+                    text = f"Lag +{int(s['lag_ms'])} ms"
+                else:
+                    text = "Off" if not s["enabled"] else sp.kind
+                r["lag"].configure(text=text)
                 if sp.name == slowest:
                     r["slow"].pack(side="right", padx=(0, 10))
                 else:
@@ -1202,7 +1569,7 @@ def gui(cfg, path, demo=False):
             in_sync = max(totals) - min(totals) < 3
             x0, w = 2, W - 34
             cv.configure(height=30 + 36 * len(rows) + 20)
-            cv.create_text(x0, 9, text="TIMING", anchor="w", fill=P["muted"], font=F["tiny"])
+            cv.create_text(x0, 9, text="TIMING", anchor="w", fill=P["muted"], font=F["label"])
             cv.create_text(x0 + w, 9, anchor="e", font=F["small"],
                            text=(f"✓  In sync at {int(total)} ms" if in_sync else "⚠  Out of sync"),
                            fill=P["ok"] if in_sync else P["warn"])
@@ -1237,15 +1604,15 @@ def gui(cfg, path, demo=False):
 
 def cmd_list():
     print("Speakers:")
-    for sp in ordered(list_sinks()):
+    for sp in ordered(list_speakers()):
         print(f"  {sp.name}\n      {sp.description} [{sp.kind}]")
     print("Microphones:")
-    for src in list_sources():
-        print(f"  {src}")
+    for mic in (win_mics() if IS_WINDOWS else [(m, "") for m in list_sources()]):
+        print(f"  {mic[0]}" + (f"\n      {mic[1]}" if mic[1] else ""))
 
 
 def pick_speakers(cfg, names_arg):
-    available = {sp.name: sp for sp in list_sinks()}
+    available = {sp.name: sp for sp in list_speakers()}
     if names_arg:
         names = [n.strip() for n in names_arg.split(",") if n.strip()]
         unknown = [n for n in names if n not in available]
@@ -1257,14 +1624,17 @@ def pick_speakers(cfg, names_arg):
 
 def cmd_match(cfg, path, args):
     speakers = pick_speakers(cfg, args.speakers)
-    mic = args.mic or default_source()
+    mic = args.mic or default_mic()
     if not mic:
         raise SyncError("No microphone found (pass --mic, see --list)")
     names = [sp.name for sp in speakers]
     print(f"Matching {len(names)} speakers using microphone {mic}. Pause music and keep quiet…")
-    engine = Engine()
+    engine = make_engine()
+    if engine.reference and engine.reference not in names:
+        names.insert(0, engine.reference)
+        speakers.insert(0, next(sp for sp in list_speakers() if sp.name == engine.reference))
     try:
-        lags = auto_match(engine, names, mic, progress=lambda m: print("  " + m))
+        lags = engine.auto_match(names, mic, progress=lambda m: print("  " + m))
     finally:
         engine.stop()
     delays = align(lags)
@@ -1286,23 +1656,22 @@ def cmd_headless(cfg, path, args):
     routes = {sp.name: speaker_settings(cfg, sp)["delay_ms"] for sp in speakers}
     if not routes:
         raise SyncError("No speakers enabled (pass --speakers, see --list)")
-    engine = Engine()
+    engine = make_engine()
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     engine.set_routes(routes)
-    set_volume(VSINK, cfg.get("master", 80))
+    engine.set_master(cfg.get("master", 80))
     for sp in speakers:
-        set_volume(sp.name, speaker_settings(cfg, sp)["volume"])
+        engine.set_speaker_volume(sp.name, speaker_settings(cfg, sp)["volume"])
     print("Playing on:")
     for sp in speakers:
         print(f"  {sp.description:40s} delay {routes[sp.name]:4.0f} ms")
     print("Press Ctrl+C to stop.", flush=True)
     while not stop.wait(1):
-        for sink, (_, p) in list(engine.loops.items()):
-            if p.poll() is not None:
-                print(f"Lost {sink}; stopping.")
-                stop.set()
+        if not engine.healthy():
+            print("Lost a speaker; stopping.")
+            stop.set()
     engine.stop()
     print("Stopped.")
 
@@ -1355,7 +1724,11 @@ def selftest() -> bool:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Keep built-in and Bluetooth speakers in sync (PipeWire).")
+    if sys.stdout is None:  # windowed .exe (no console)
+        sys.stdout = open(os.devnull, "w")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w")
+    ap = argparse.ArgumentParser(description="Keep built-in and Bluetooth speakers in sync (Linux and Windows).")
     ap.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     ap.add_argument("--list", action="store_true", help="list speakers and microphones")
     ap.add_argument("--match", action="store_true", help="auto-match speaker delays with the microphone")
@@ -1371,7 +1744,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if np is None:
-        print("Bluetooth Lag Sync needs numpy.\n" + INSTALL_HINT, file=sys.stderr)
+        print("Bluetooth Lag Sync needs numpy.\n" + ("pip install numpy soundcard" if IS_WINDOWS else INSTALL_HINT),
+              file=sys.stderr)
         return 2
     if args.selftest:
         return 0 if selftest() else 1
@@ -1386,7 +1760,7 @@ def main(argv=None):
             return 0
         if args.theme:
             cfg["theme"] = args.theme
-        check_requirements()
+        check_platform()
         if args.list:
             cmd_list()
         elif args.match:

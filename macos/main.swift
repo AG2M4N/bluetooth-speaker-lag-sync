@@ -713,20 +713,62 @@ final class AppModel: ObservableObject {
 
 // MARK: - UI
 
-/// Black background with soft, muted colours.
+extension Color {
+    init(hex: UInt32) {
+        self.init(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255,
+                  blue: Double(hex & 0xFF) / 255)
+    }
+}
+
+/// Near-black with a hint of green, thin borders, GitHub-style green accents.
 enum Palette {
-    static let bg = Color.black
-    static let card = Color(white: 0.06)
-    static let cardHover = Color(white: 0.085)
-    static let border = Color.white.opacity(0.07)
-    static let text = Color(white: 0.93)
-    static let muted = Color(white: 0.55)
-    static let lagBar = Color(white: 0.32)
-    static let accent = Color(red: 0.71, green: 0.65, blue: 1.00)   // lavender
-    static let mint = Color(red: 0.49, green: 0.88, blue: 0.71)     // playing / in sync
-    static let peach = Color(red: 0.96, green: 0.75, blue: 0.48)    // warnings
-    static let coral = Color(red: 0.95, green: 0.55, blue: 0.51)    // stop
-    static let onAccent = Color(white: 0.05)
+    static let bg = Color(hex: 0x0B0F0D)
+    static let card = Color(hex: 0x111614)
+    static let cardHover = Color(hex: 0x151B18)
+    static let border = Color(hex: 0x232B27)
+    static let borderHover = Color(hex: 0x34403A)
+    static let text = Color(hex: 0xE6EDF3)
+    static let muted = Color(hex: 0x8B949E)
+    static let track = Color(hex: 0x232B27)
+    static let lagBar = Color(hex: 0x3A443F)
+    static let accent = Color(hex: 0x3FB950)       // green: sliders, chips, links
+    static let mint = Color(hex: 0x3FB950)         // playing / in sync
+    static let peach = Color(hex: 0xD29922)        // warnings
+    static let primary = Color(hex: 0x238636)      // Start button
+    static let danger = Color(hex: 0xDA3633)       // Stop button
+    static let secondary = Color(hex: 0x161B19)
+    static let coral = danger
+    static let onAccent = Color.white
+}
+
+/// Small monospaced uppercase label, like "BUILD & SHIP".
+struct SectionLabel: View {
+    let text: String
+    var color: Color = Palette.muted
+    var body: some View {
+        Text(text.uppercased())
+            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+            .tracking(1.2)
+            .foregroundStyle(color)
+    }
+}
+
+/// Square tile with a thin border and a light icon.
+struct IconTile: View {
+    let systemName: String
+    var on = true
+    var size: CGFloat = 32
+    var tint: Color = Palette.text
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.bg)
+            RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Palette.border, lineWidth: 1)
+            Image(systemName: systemName)
+                .font(.system(size: size * 0.4, weight: .regular))
+                .foregroundStyle(on ? tint : Palette.muted)
+        }
+        .frame(width: size, height: size)
+    }
 }
 
 struct PulseDot: View {
@@ -760,11 +802,13 @@ struct StatusPill: View {
             calibrating ? ("Matching", Palette.peach) : running ? ("Playing", Palette.mint) : ("Off", Palette.muted)
         HStack(spacing: 6) {
             PulseDot(color: color, pulsing: running || calibrating).id(text)
-            Text(text).font(.system(size: 11, weight: .semibold)).foregroundStyle(color)
+            Text(text.uppercased())
+                .font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(0.8)
+                .foregroundStyle(color)
         }
         .padding(.horizontal, 9).padding(.vertical, 4)
-        .background(Capsule().fill(color.opacity(0.12)))
-        .overlay(Capsule().strokeBorder(color.opacity(0.22), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(color.opacity(0.1)))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(color.opacity(0.3), lineWidth: 1))
         .fixedSize()
         .animation(.easeInOut(duration: 0.25), value: text)
     }
@@ -794,11 +838,11 @@ struct SoftButtonBody: View {
             .foregroundStyle(foreground.opacity(enabled ? 1 : 0.45))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(fill.opacity(enabled ? (hover ? 1 : 0.85) : 0.3)))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Palette.border, lineWidth: bordered ? 1 : 0))
-            .shadow(color: fill.opacity(hover && enabled && !bordered ? 0.35 : 0), radius: 10)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(fill.opacity(enabled ? (hover ? 1 : 0.9) : 0.35)))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(hover ? Palette.borderHover : Palette.border, lineWidth: bordered ? 1 : 0))
+            .shadow(color: fill.opacity(hover && enabled && !bordered ? 0.3 : 0), radius: 8)
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
             .contentShape(Rectangle())
             .onHover { h in withAnimation(.easeOut(duration: 0.18)) { hover = h } }
@@ -821,9 +865,10 @@ struct IconButtonBody: View {
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(hover ? Palette.text : Palette.muted)
             .frame(width: size, height: size)
-            .background(Circle().fill(Color.white.opacity(hover ? 0.09 : 0)))
-            .scaleEffect(configuration.isPressed ? 0.85 : 1)
-            .contentShape(Circle())
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(hover ? Palette.cardHover : .clear))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(hover ? Palette.border : .clear, lineWidth: 1))
+            .scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .contentShape(Rectangle())
             .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
             .animation(.spring(response: 0.2, dampingFraction: 0.55), value: configuration.isPressed)
     }
@@ -835,10 +880,10 @@ struct CardBackground: ViewModifier {
         content
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(hover ? Palette.cardHover : Palette.card))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(hover ? Color.white.opacity(0.11) : Palette.border, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(hover ? Palette.borderHover : Palette.border, lineWidth: 1))
             .onHover { h in withAnimation(.easeOut(duration: 0.2)) { hover = h } }
     }
 }
@@ -862,7 +907,7 @@ struct SoftSlider: View {
             let frac = CGFloat((value - range.lowerBound) / (range.upperBound - range.lowerBound))
             let x = knob / 2 + (w - knob) * min(1, max(0, frac))
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.1)).frame(height: 4)
+                Capsule().fill(Palette.track).frame(height: 4)
                 Capsule().fill(Palette.accent).frame(width: max(4, x), height: 4)
                 Circle().fill(Palette.accent.opacity(dragging ? 0.28 : 0))
                     .frame(width: knob + 12, height: knob + 12)
@@ -895,7 +940,7 @@ struct SoftSwitch: View {
 
     var body: some View {
         ZStack(alignment: isOn ? .trailing : .leading) {
-            Capsule().fill(isOn ? Palette.accent : Color.white.opacity(0.14))
+            Capsule().fill(isOn ? Palette.primary : Palette.track)
             Circle().fill(Color.white)
                 .padding(2.5)
                 .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
@@ -920,14 +965,7 @@ struct SpeakerCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(s.enabled ? Palette.accent.opacity(0.14) : Color.white.opacity(0.05))
-                    Image(systemName: device.icon)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(s.enabled ? Palette.accent : Palette.muted)
-                }
-                .frame(width: 32, height: 32)
+                IconTile(systemName: device.icon, on: s.enabled)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(device.name)
@@ -941,11 +979,10 @@ struct SpeakerCard: View {
                 }
                 Spacer(minLength: 4)
                 if s.enabled && isSlowest {
-                    Text("Slowest")
-                        .font(.system(size: 10, weight: .semibold))
+                    SectionLabel(text: "Slowest", color: Palette.accent)
                         .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Capsule().fill(Palette.accent.opacity(0.14)))
-                        .foregroundStyle(Palette.accent)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Palette.accent.opacity(0.1)))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Palette.accent.opacity(0.3), lineWidth: 1))
                         .help("Everyone else waits for this speaker")
                         .transition(.scale.combined(with: .opacity))
                 }
@@ -999,7 +1036,7 @@ struct AlignmentView: View {
         let inSync = (totals.max() ?? 0) - (totals.min() ?? 0) < 3
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("TIMING").font(.system(size: 10, weight: .bold)).tracking(0.8).foregroundStyle(Palette.muted)
+                SectionLabel(text: "Timing")
                 Spacer()
                 HStack(spacing: 5) {
                     Image(systemName: inSync ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -1016,7 +1053,7 @@ struct AlignmentView: View {
                         let w = geo.size.width
                         let k: Double = grown ? 1 : 0
                         ZStack(alignment: .leading) {
-                            Capsule().fill(Color.white.opacity(0.05))
+                            Capsule().fill(Palette.track.opacity(0.6))
                             HStack(spacing: 2) {
                                 Capsule().fill(Palette.lagBar).frame(width: max(0, w * r.lag / total * k))
                                 Capsule().fill(Palette.accent).frame(width: max(0, w * r.delay / total * k))
@@ -1090,11 +1127,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             // Header
             HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Palette.accent.opacity(0.16))
-                    Image(systemName: "hifispeaker.2.fill").font(.system(size: 14)).foregroundStyle(Palette.accent)
-                }
-                .frame(width: 30, height: 30)
+                IconTile(systemName: "hifispeaker.2.fill", size: 32, tint: Palette.accent)
                 Text("EchoSync").font(.system(size: 15, weight: .bold)).foregroundStyle(Palette.text)
                 StatusPill(running: model.running, calibrating: model.calibrating)
                 Spacer()
@@ -1112,6 +1145,7 @@ struct ContentView: View {
             .padding(.bottom, 4)
 
             // Speakers
+            SectionLabel(text: "Speakers").padding(.top, 2)
             ForEach(model.devices) { dev in
                 SpeakerCard(device: dev, s: binding(dev.uid),
                             isSlowest: model.matchedLag?.name == dev.name,
@@ -1150,7 +1184,7 @@ struct ContentView: View {
                         Text(model.running ? "Stop" : "Start")
                     }
                 }
-                .buttonStyle(SoftButtonStyle(fill: model.running ? Palette.coral : Palette.accent,
+                .buttonStyle(SoftButtonStyle(fill: model.running ? Palette.danger : Palette.primary,
                                              foreground: Palette.onAccent))
                 .keyboardShortcut(.defaultAction)
                 .disabled(model.calibrating)
@@ -1168,7 +1202,7 @@ struct ContentView: View {
                         }
                     }
                 }
-                .buttonStyle(SoftButtonStyle(fill: Color(white: 0.11), foreground: Palette.text, bordered: true))
+                .buttonStyle(SoftButtonStyle(fill: Palette.secondary, foreground: Palette.text, bordered: true))
                 .disabled(model.calibrating)
                 .help("Pause your music first. Chirps each speaker and listens with the Mac mic.")
             }
@@ -1181,10 +1215,16 @@ struct ContentView: View {
 
             Rectangle().fill(Palette.border).frame(height: 1).padding(.top, 2)
             HStack {
-                Text("v1.0").font(.system(size: 10)).foregroundStyle(Palette.muted.opacity(0.6))
+                Text("v1.0").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted.opacity(0.7))
                 Spacer()
-                Button("Quit EchoSync") { model.stop(); NSApp.terminate(nil) }
-                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.muted)
+                Button { model.stop(); NSApp.terminate(nil) } label: {
+                    HStack(spacing: 4) {
+                        Text("Quit EchoSync").foregroundStyle(Palette.text)
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(Palette.accent)
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(16)
