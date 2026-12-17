@@ -1538,7 +1538,7 @@ def gui(cfg, path, demo=False):
                 else:
                     text = "Off" if not s["enabled"] else sp.kind
                 r["lag"].configure(text=text)
-                if sp.name == slowest:
+                if sp.name == slowest and sp.name != self.ref:   # the default output already says so
                     r["slow"].pack(side="right", padx=(0, 10))
                 else:
                     r["slow"].pack_forget()
