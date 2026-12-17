@@ -1,7 +1,7 @@
 # Bluetooth Lag Sync
 
-[![Build](https://github.com/AG2M4N/bluetooth-lag-sync/actions/workflows/build.yml/badge.svg)](https://github.com/AG2M4N/bluetooth-lag-sync/actions/workflows/build.yml)
-[![Release](https://img.shields.io/github/v/release/AG2M4N/bluetooth-lag-sync)](https://github.com/AG2M4N/bluetooth-lag-sync/releases/latest)
+[![Build](https://github.com/AG2M4N/bluetooth-speaker-lag-sync/actions/workflows/build.yml/badge.svg)](https://github.com/AG2M4N/bluetooth-speaker-lag-sync/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/AG2M4N/bluetooth-speaker-lag-sync)](https://github.com/AG2M4N/bluetooth-speaker-lag-sync/releases/latest)
 
 Play your computer's sound on **several speakers at once** (built-in speakers, Amazon Echo and other Bluetooth speakers, USB or HDMI) and keep them **perfectly in sync**. Works on **macOS**, **Windows** and **Linux**.
 
@@ -22,7 +22,7 @@ Bluetooth speakers play 150–400 ms after a computer's own speakers. That's why
 
 ## Download
 
-Grab the latest build from **[Releases](https://github.com/AG2M4N/bluetooth-lag-sync/releases/latest)**:
+Grab the latest build from **[Releases](https://github.com/AG2M4N/bluetooth-speaker-lag-sync/releases/latest)**:
 
 | | File | Requirements |
 |---|---|---|

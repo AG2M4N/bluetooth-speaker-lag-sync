@@ -26,4 +26,4 @@ cd bluetooth-lag-sync-linux
 bluetooth-lag-sync
 ```
 
-See the [README](https://github.com/AG2M4N/bluetooth-lag-sync#readme) for details.
+See the [README](https://github.com/AG2M4N/bluetooth-speaker-lag-sync#readme) for details.
