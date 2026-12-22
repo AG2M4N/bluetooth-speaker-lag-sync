@@ -1353,13 +1353,28 @@ struct HelpView: View {
 struct QRCode: View {
     let text: String
 
-    static func image(_ text: String) -> NSImage? {
+    @MainActor private static var latest: (text: String, image: NSImage)?
+
+    /// Drawn once per address, and ahead of time in the background, because drawing it takes longer than a frame.
+    @MainActor static func prepare(_ text: String) async {
+        guard latest?.text != text, let bitmap = await Task.detached(operation: { draw(text) }).value else { return }
+        latest = (text, NSImage(cgImage: bitmap, size: NSSize(width: bitmap.width, height: bitmap.height)))
+    }
+
+    @MainActor static func image(_ text: String) -> NSImage? {
+        if let latest, latest.text == text { return latest.image }
+        guard let bitmap = draw(text) else { return nil }
+        let image = NSImage(cgImage: bitmap, size: NSSize(width: bitmap.width, height: bitmap.height))
+        latest = (text, image)
+        return image
+    }
+
+    nonisolated private static func draw(_ text: String) -> CGImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"
-        guard let small = filter.outputImage?.transformed(by: .init(scaleX: 12, y: 12)),
-              let image = CIContext().createCGImage(small, from: small.extent) else { return nil }
-        return NSImage(cgImage: image, size: small.extent.size)
+        guard let small = filter.outputImage?.transformed(by: .init(scaleX: 12, y: 12)) else { return nil }
+        return CIContext().createCGImage(small, from: small.extent)
     }
 
     var body: some View {
@@ -1377,16 +1392,17 @@ struct RoomCard: View {
     @ObservedObject var model: AppModel
     @ObservedObject var server: RoomServer
     @ObservedObject var finder: RoomFinder
+    @Binding var code: String?
     @State private var copied = false
     @State private var typing = false
-    @State private var showCode = false
+    @FocusState private var focused: Bool
     @AppStorage("roomAddress") private var typed = ""
 
     private var detail: (text: String, color: Color) {
         switch server.state {
         case .off: ("Let PCs, iPads and phones on your Wi-Fi play along", Palette.muted)
         case .starting(let step): (step, Palette.peach)
-        case .running(let address, let ours): (ours ? address : "\(address), started outside EchoSync", Palette.mint)
+        case .running(let address, let ours): (ours ? address : "\(address)\nStarted elsewhere", Palette.mint)
         case .failed(let reason): (reason, Palette.peach)
         }
     }
@@ -1398,10 +1414,8 @@ struct RoomCard: View {
         VStack(spacing: 12) {
             row("Speaker Room", detail.text, detail.color, icon: "dot.radiowaves.left.and.right", on: server.isOn) {
                 if let address {
-                    Button { withAnimation(.easeOut(duration: 0.18)) { showCode.toggle() } } label: {
-                        Image(systemName: "qrcode").foregroundStyle(showCode ? Palette.accent : Palette.muted)
-                    }
-                    .buttonStyle(IconButtonStyle()).help(showCode ? "Hide the QR code" : "Show a QR code to scan")
+                    Button { withAnimation(.smooth(duration: 0.25)) { code = address } } label: { Image(systemName: "qrcode") }
+                        .buttonStyle(IconButtonStyle()).help("Show a QR code to scan")
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString("http://\(address)", forType: .string)
@@ -1418,15 +1432,6 @@ struct RoomCard: View {
                     .allowsHitTesting(stoppable).opacity(stoppable ? 1 : 0.45)
                     .help(stoppable ? "Start or stop the room" : "Stop it where you started it")
             }
-            if showCode, let address {
-                VStack(spacing: 8) {
-                    QRCode(text: "http://\(address)")
-                    Text("Scan with a phone or tablet on the same Wi-Fi")
-                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                }
-                .frame(maxWidth: .infinity)
-                .transition(.opacity)
-            }
             Rectangle().fill(Palette.border).frame(height: 1)
             row("Share Mac audio", model.shareStatus, Palette.muted, icon: "music.note", on: model.sharing) {
                 SoftSwitch(isOn: Binding(get: { model.sharing }, set: { model.setSharing($0) }))
@@ -1436,64 +1441,92 @@ struct RoomCard: View {
             joining
         }
         .card()
-        .animation(.easeInOut(duration: 0.2), value: server.state)
+        .animation(.smooth(duration: 0.3), value: server.state)
+        .task(id: address) {
+            guard let address else { return }
+            await QRCode.prepare("http://\(address)")
+        }
+        .onChange(of: address) { code = nil }
+        .animation(.smooth(duration: 0.3), value: others)
+        .animation(.smooth(duration: 0.3), value: model.joined)
+        .animation(.smooth(duration: 0.3), value: model.sharing)
         .task {                                             // only while the panel is open
             while !Task.isCancelled {
                 await server.refresh()
                 try? await Task.sleep(for: .seconds(2))
             }
         }
-        .onAppear { finder.start() }
-        .onDisappear { finder.stop() }
     }
 
     private var others: [RoomFinder.Room] { finder.rooms.filter { $0.name != server.announcedName } }
 
     private var hint: String {
         if !model.joinStatus.isEmpty { return model.joinStatus }
-        return others.isEmpty ? "Looking for rooms on your network. For one on a PC, type its address."
-            : "Play a room from another Mac on these speakers"
+        switch others.count {
+        case 0: return "Looking for rooms on your network. For one on a PC, type its address."
+        case 1: return "\(others[0].name) is nearby"
+        default: return "\(others.count) nearby: " + others.map(\.name).joined(separator: ", ")
+        }
     }
 
+    /// Always the same height: what's found, and the address box, take the place of the hint.
     @ViewBuilder private var joining: some View {
         if let room = model.joined {
             row(room, model.joinStatus, Palette.mint, icon: "headphones", on: true) {
                 SoftSwitch(isOn: Binding(get: { true }, set: { _ in model.leaveRoom() })).help("Leave this room")
             }
         } else {
-            row("Join another room", hint, model.joinStatus.isEmpty ? Palette.muted : Palette.peach, icon: "headphones", on: false) {
-                Button { withAnimation(.easeOut(duration: 0.15)) { typing.toggle() } } label: { Image(systemName: "keyboard") }
-                    .buttonStyle(IconButtonStyle()).help("Type a room's address")
-            }
-            ForEach(others) { room in
-                HStack {
-                    Text(room.name).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.text).lineLimit(1)
-                    Spacer()
-                    joinButton { model.join(room.name, address: room.address) }
+            HStack(spacing: 10) {
+                IconTile(systemName: "headphones", on: !others.isEmpty, tint: Palette.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Join another room").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text).lineLimit(1)
+                    if typing {
+                        TextField("192.168.0.5:8765", text: $typed)
+                            .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced)).foregroundStyle(Palette.text)
+                            .padding(.horizontal, 8).frame(height: 26)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Palette.bg))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
+                            .frame(height: 28)
+                            .focused($focused)
+                            .onSubmit(joinTyped)
+                            .onAppear { focused = true }
+                            .transition(.opacity)
+                    } else {
+                        Text(hint).font(.system(size: 11))
+                            .foregroundStyle(!model.joinStatus.isEmpty ? Palette.peach : others.isEmpty ? Palette.muted : Palette.mint)
+                            .steady(hint, lines: 2)
+                            .transition(.opacity)
+                    }
                 }
-                .padding(.leading, 42)
-            }
-            if typing {
-                HStack(spacing: 8) {
-                    TextField("192.168.0.5:8765", text: $typed)
-                        .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced)).foregroundStyle(Palette.text)
-                        .padding(.horizontal, 9).padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Palette.bg))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
-                        .onSubmit(joinTyped)
-                    joinButton(joinTyped).disabled(Self.address(typed) == nil)
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    if typing {
+                        joinButton("Join", joinTyped).disabled(Self.address(typed) == nil)
+                    } else if others.count == 1 {
+                        joinButton("Join") { model.join(others[0].name, address: others[0].address) }.transition(.opacity)
+                    } else if others.count > 1 {
+                        Menu("Join") { ForEach(others) { room in Button(room.name) { model.join(room.name, address: room.address) } } }
+                            .menuStyle(.button).buttonStyle(.plain).fixedSize()
+                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.accent).tint(Palette.accent)
+                            .disabled(model.calibrating).transition(.opacity)
+                    }
+                    Button { withAnimation(.smooth(duration: 0.25)) { typing.toggle() } } label: {
+                        Image(systemName: typing ? "xmark" : "keyboard")
+                    }
+                    .buttonStyle(IconButtonStyle()).help(typing ? "Cancel" : "Type a room's address")
                 }
-                .padding(.leading, 42)
             }
         }
     }
 
     private func joinTyped() {
-        if let address = Self.address(typed) { model.join(address, address: address) }
+        guard let address = Self.address(typed) else { return }
+        typing = false
+        model.join(address, address: address)
     }
 
-    private func joinButton(_ action: @escaping () -> Void) -> some View {
-        Button("Join", action: action)
+    private func joinButton(_ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
             .buttonStyle(.plain).font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.accent)
             .disabled(model.calibrating)
     }
@@ -1511,13 +1544,21 @@ struct RoomCard: View {
         HStack(spacing: 10) {
             IconTile(systemName: icon, on: on, tint: Palette.accent)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text)
-                Text(detail).font(.system(size: 11)).foregroundStyle(color)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text).lineLimit(1)
+                Text(detail).font(.system(size: 11)).foregroundStyle(color).steady(detail, lines: 2)
             }
             Spacer(minLength: 4)
             HStack(spacing: 4) { controls() }
         }
+    }
+}
+
+extension View {
+    /// Text that changes always takes up the same space, so the panel never changes size under the pointer.
+    /// Anything that doesn't fit is in the tooltip.
+    func steady(_ text: String, lines: Int) -> some View {
+        lineLimit(lines).multilineTextAlignment(.leading)
+            .frame(height: CGFloat(lines) * 14, alignment: .topLeading).help(text)
     }
 }
 
@@ -1529,14 +1570,14 @@ struct UpdateRow: View {
         switch updater.state {
         case .available(let update):
             HStack(spacing: 10) {
-                Text("Version \(update.version) is out").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.text)
+                Text("\(update.version) is out").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.text).lineLimit(1)
                 link("What's new", Palette.muted) { NSWorkspace.shared.open(update.page) }
                 link("Update", Palette.accent) { Task { await updater.install(update) } }
                     .help("Downloads it, then reopens EchoSync. Sound stops for a few seconds.")
             }
         case .installing(let step): note(step, Palette.peach)
         case .checking: note("Checking for updates…", Palette.muted)
-        case .failed(let reason): link(reason, Palette.peach) { check() }.help("Click to try again")
+        case .failed(let reason): link(reason, Palette.peach) { check() }.help("\(reason) Click to try again.")
         case .current: note("v\(updater.version) is the newest", Palette.muted)
         case .idle: link("v\(updater.version)", Palette.muted) { check() }.help("Check for updates")
         }
@@ -1545,21 +1586,82 @@ struct UpdateRow: View {
     private func check() { Task { await updater.check() } }
 
     private func note(_ text: String, _ color: Color) -> some View {
-        Text(text).font(.system(size: 11)).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+        Text(text).font(.system(size: 11, weight: .medium)).foregroundStyle(color).steady(text, lines: 1)
     }
 
     private func link(_ text: String, _ color: Color, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(text).font(.system(size: 11, weight: .medium)).foregroundStyle(color)
-                .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            Text(text).font(.system(size: 11, weight: .medium)).foregroundStyle(color).steady(text, lines: 1)
         }
         .buttonStyle(.plain)
     }
 }
 
+/// Holds the panel's scrolling part at one height for as long as the panel is open.
+///
+/// macOS resizes a menu bar window in a single step, a frame apart from its contents, so any change in height
+/// shows up as a jolt. The height is picked while the panel is closed; after that, things move inside it.
+struct SteadyScroll<Content: View>: View {
+    @ViewBuilder var content: Content
+    @State private var natural: CGFloat = 0
+    @State private var held: CGFloat?
+
+    private var limit: CGFloat { max(300, (NSScreen.main?.visibleFrame.height ?? 800) - 230) }
+
+    var body: some View {
+        ScrollView {
+            content
+                .padding(.vertical, 6)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { natural = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: min(limit, held ?? max(natural, 1)))
+        .mask {                                              // soft edges where there is more to scroll to
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 6)
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: 6)
+            }
+        }
+        .padding(.vertical, -6)
+        .background(PanelWatcher { open in held = open ? natural : nil })
+    }
+}
+
+/// Tells when the menu bar panel opens and closes. SwiftUI keeps its view alive in between.
+struct PanelWatcher: NSViewRepresentable {
+    var changed: (Bool) -> Void
+
+    final class Watcher: NSView {
+        var changed: ((Bool) -> Void)?
+        private var token: NSObjectProtocol?
+        private var open = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            token.map(NotificationCenter.default.removeObserver)
+            guard let window else { return report(false) }
+            token = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.report(window.isVisible) }
+            }
+            report(window.isVisible)
+        }
+
+        private func report(_ now: Bool) {
+            guard now != open else { return }
+            open = now
+            DispatchQueue.main.async { self.changed?(now) }
+        }
+    }
+
+    func makeNSView(context: Context) -> Watcher { let v = Watcher(); v.changed = changed; return v }
+    func updateNSView(_ view: Watcher, context: Context) { view.changed = changed }
+}
+
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @State private var showHelp = false
+    @State private var code: String?            // address shown as a QR code
     @State private var spin = 0.0
 
     private func binding(_ uid: String) -> Binding<SpeakerSettings> {
@@ -1596,36 +1698,56 @@ struct ContentView: View {
             }
             .padding(.bottom, 4)
 
-            // Speakers
-            SectionLabel(text: "Speakers").padding(.top, 2)
-            ForEach(model.devices) { dev in
-                SpeakerCard(device: dev, s: binding(dev.uid),
-                            isSlowest: model.matchedLag?.name == dev.name,
-                            onToggle: { model.setEnabled(dev.uid, $0) },
-                            locked: model.calibrating)
-            }
-            if !model.devices.contains(where: \.isBluetooth) {
-                Label("No Bluetooth speaker connected. Connect your Echo from the Bluetooth menu, then press ↻.",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11)).foregroundStyle(Palette.peach)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            SteadyScroll {
+                VStack(alignment: .leading, spacing: 10) {
+                    // Speakers
+                    SectionLabel(text: "Speakers").padding(.top, 2)
+                    ForEach(model.devices) { dev in
+                        SpeakerCard(device: dev, s: binding(dev.uid),
+                                    isSlowest: model.matchedLag?.name == dev.name,
+                                    onToggle: { model.setEnabled(dev.uid, $0) },
+                                    locked: model.calibrating)
+                    }
+                    if !model.devices.contains(where: \.isBluetooth) {
+                        Label("No Bluetooth speaker connected. Connect your Echo from the Bluetooth menu, then press ↻.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11)).foregroundStyle(Palette.peach)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
 
-            if !alignmentRows.isEmpty {
-                AlignmentView(rows: alignmentRows)
-                    .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
-            }
+                    if !alignmentRows.isEmpty {
+                        AlignmentView(rows: alignmentRows)
+                            .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+                    }
 
-            // Master volume
-            HStack(spacing: 10) {
-                Image(systemName: "speaker.fill").font(.system(size: 11)).foregroundStyle(Palette.muted)
-                SoftSlider(value: $model.masterVolume, range: 0...1)
-                Image(systemName: "speaker.wave.3.fill").font(.system(size: 11)).foregroundStyle(Palette.muted)
-            }
-            .padding(.horizontal, 4).padding(.vertical, 6)
-            .help("Volume for all speakers")
+                    // Master volume
+                    HStack(spacing: 10) {
+                        Image(systemName: "speaker.fill").font(.system(size: 11)).foregroundStyle(Palette.muted)
+                        SoftSlider(value: $model.masterVolume, range: 0...1)
+                        Image(systemName: "speaker.wave.3.fill").font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    }
+                    .padding(.horizontal, 4).padding(.vertical, 6)
+                    .help("Volume for all speakers")
 
-            RoomCard(model: model, server: model.server, finder: model.finder)
+                    RoomCard(model: model, server: model.server, finder: model.finder, code: $code)
+                }
+            }
+            .opacity(code == nil ? 1 : 0.12)
+            .allowsHitTesting(code == nil)
+            .overlay {
+                if let code {
+                    VStack(spacing: 10) {
+                        QRCode(text: "http://\(code)")
+                        Text("Scan with a phone or tablet on the same Wi-Fi")
+                            .font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.text)
+                        Text("Click anywhere to close").font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { withAnimation(.smooth(duration: 0.25)) { self.code = nil } }
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                }
+            }
 
             // Actions
             HStack(spacing: 10) {
@@ -1637,6 +1759,7 @@ struct ContentView: View {
                             .contentTransition(.symbolEffect(.replace))
                         Text(model.running ? "Stop" : "Start")
                     }
+                    .frame(height: 16)
                 }
                 .buttonStyle(SoftButtonStyle(fill: model.running ? Palette.danger : Palette.primary,
                                              foreground: Palette.onAccent))
@@ -1655,6 +1778,7 @@ struct ContentView: View {
                             Text("Auto-match")
                         }
                     }
+                    .frame(height: 16)
                 }
                 .buttonStyle(SoftButtonStyle(fill: Palette.secondary, foreground: Palette.text, bordered: true))
                 .disabled(model.calibrating)
@@ -1663,7 +1787,7 @@ struct ContentView: View {
 
             Text(model.status)
                 .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                .fixedSize(horizontal: false, vertical: true)
+                .steady(model.status, lines: 2)
                 .contentTransition(.opacity)
                 .animation(.easeInOut(duration: 0.25), value: model.status)
 
@@ -1673,13 +1797,14 @@ struct ContentView: View {
                 Spacer()
                 Button { model.stop(); NSApp.terminate(nil) } label: {
                     HStack(spacing: 4) {
-                        Text("Quit EchoSync").foregroundStyle(Palette.text)
+                        Text("Quit EchoSync").foregroundStyle(Palette.text).lineLimit(1).fixedSize()
                         Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(Palette.accent)
                     }
                     .font(.system(size: 11, weight: .medium))
                 }
                 .buttonStyle(.plain)
             }
+            .frame(height: 16)
         }
         .padding(16)
         .frame(width: 360)
@@ -1694,6 +1819,7 @@ struct ContentView: View {
 /// Handles echosync://share, which the Speaker Room page opens.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppModel.shared.finder.start()          // always looking, so rooms are listed before the panel opens
         Task {
             while true {
                 await AppModel.shared.updater.checkDaily()

@@ -1,9 +1,11 @@
+**New in 1.1.1:** EchoSync's panel is smooth and steady. It keeps its size while it's open, nearby rooms appear in place with a Join button, and the QR code opens over the panel. EchoSync 1.1.0 can update itself: click **Update** at the bottom of its panel.
+
 **New in 1.1: play in sync on every device in the house.** Run a Speaker Room on one computer, and PCs, iPads and phones on your Wi-Fi join from the browser.
 
 - **Speaker Room:** add songs from any device, or share whatever your Mac is playing. Start it from EchoSync's menu bar panel, or with the start script on Windows and Linux. Join by scanning a QR code.
 - **Auto-sync:** the host's microphone listens to each device and lines it up, Bluetooth speakers included.
 - **Mac to Mac:** EchoSync finds rooms on your network and plays them through its own synced speakers.
-- **Updates:** EchoSync offers new versions from here, starting with this one. If you have 1.0, download 1.1 by hand once.
+- **Updates:** EchoSync offers new versions from here, from 1.1.0 on. If you have 1.0, download this version by hand once.
 
 ## Downloads
 

@@ -1,7 +1,8 @@
 // Starts and stops the Speaker Room server (../server) that is bundled in the app.
 //
 // The server is a small Python program. The first start creates a private Python
-// environment in Application Support and installs its two packages there.
+// environment in Application Support and installs its two packages there. Problems are
+// written to ~/Library/Application Support/EchoSync/room.log.
 
 import Foundation
 
@@ -101,11 +102,11 @@ final class RoomServer: ObservableObject {
             }
             set(.starting("Setting up, first time only…"))
             guard await run(base, ["-m", "venv", "--clear", env.path], log) == 0 else {
-                return fail("Couldn't set up Python. Details are in \(log.path)")
+                return fail("Couldn't set up Python. See room.log for details.")
             }
             let requirements = source.appendingPathComponent("requirements.txt").path
             guard await run(python, ["-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", requirements], log) == 0 else {
-                return fail("Couldn't download the room's packages. Check the internet connection and try again.")
+                return fail("Couldn't download what the room needs. Are you online?")
             }
             set(.starting("Starting…"))
         }
@@ -134,13 +135,13 @@ final class RoomServer: ObservableObject {
             }
         }
         stop()
-        return fail("The room didn't start. Details are in \(log.path)")
+        return fail("The room didn't start. See room.log for details.")
     }
 
     private func exited(_ p: Process) {
         guard process === p else { return }                 // we stopped it ourselves
         (process, lifeline) = (nil, nil)
-        set(.failed("The room stopped unexpectedly. Details are in \(home.appendingPathComponent("room.log").path)"))
+        set(.failed("The room stopped unexpectedly. See room.log for details."))
     }
 
     /// The address other devices should open, or nil if no room is answering.

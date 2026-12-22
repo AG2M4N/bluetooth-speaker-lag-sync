@@ -48,26 +48,26 @@ final class Updater: ObservableObject {
             var request = URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SyncError("GitHub isn't answering. Try again later.") }
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SyncError("GitHub isn't answering.") }
             lastCheck = Date()
             let update = try parse(data)
             state = update.map { .available($0) } ?? (quietly ? .idle : .current)
         } catch {
-            state = quietly ? .idle : .failed((error as? SyncError)?.message ?? "Couldn't check for updates. Are you online?")
+            state = quietly ? .idle : .failed((error as? SyncError)?.message ?? "Couldn't check for updates.")
         }
     }
 
     /// The newest release if it is newer than this app, or nil.
     private func parse(_ data: Data) throws -> Update? {
         guard let release = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tag = release["tag_name"] as? String else { throw SyncError("GitHub sent something unexpected.") }
+              let tag = release["tag_name"] as? String else { throw SyncError("GitHub sent something odd.") }
         let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
         guard Self.isNewer(version, than: self.version) else { return nil }
         guard let assets = release["assets"] as? [[String: Any]],
               let zip = assets.first(where: { $0["name"] as? String == "EchoSync-macOS.zip" }),
               let link = zip["browser_download_url"] as? String, link.hasPrefix(downloads), let url = URL(string: link),
               let size = zip["size"] as? Int, let digest = zip["digest"] as? String, digest.hasPrefix("sha256:") else {
-            throw SyncError("Version \(version) is out, but its Mac download isn't ready yet.")
+            throw SyncError("\(version) isn't ready to download yet.")
         }
         let page = (release["html_url"] as? String).flatMap(URL.init) ?? feed
         return Update(version: version, url: url, size: size, sha256: String(digest.dropFirst(7)), page: page)
@@ -78,11 +78,11 @@ final class Updater: ObservableObject {
         do {
             // macOS runs apps opened straight from a download out of a hidden read-only copy.
             guard !app.path.contains("/AppTranslocation/"), FileManager.default.isWritableFile(atPath: app.deletingLastPathComponent().path) else {
-                throw SyncError("Move EchoSync to your Applications folder first, then update.")
+                throw SyncError("Move EchoSync to Applications first.")
             }
             state = .installing("Downloading version \(update.version)…")
             let (file, response) = try await URLSession.shared.download(from: update.url)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SyncError("The download failed. Try again later.") }
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SyncError("The download failed.") }
             let work = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: app, create: true)
             defer { try? FileManager.default.removeItem(at: work) }
             let zip = work.appendingPathComponent("update.zip")
@@ -94,12 +94,12 @@ final class Updater: ObservableObject {
             try await Task.detached {
                 let data = try Data(contentsOf: zip, options: .mappedIfSafe)
                 let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                guard data.count == update.size, hash == update.sha256.lowercased() else { throw SyncError("The download was damaged, so it wasn't installed.") }
+                guard data.count == update.size, hash == update.sha256.lowercased() else { throw SyncError("The download was damaged. Not installed.") }
                 guard Self.run("/usr/bin/ditto", "-x", "-k", zip.path, work.path) == 0 else { throw SyncError("The download couldn't be unpacked.") }
                 let info = Self.info(new), found = info["CFBundleShortVersionString"] as? String ?? ""
                 guard info["CFBundleIdentifier"] as? String == id, Self.isNewer(found, than: current),
                       Self.run("/usr/bin/codesign", "--verify", "--deep", "--strict", new.path) == 0 else {
-                    throw SyncError("The download isn't a newer, intact EchoSync, so it wasn't installed.")
+                    throw SyncError("Not a valid update. Not installed.")
                 }
                 // The keychain may ask for a password here. Without the certificate, or an answer, the update still works; macOS just asks for permissions again.
                 if Self.run("/usr/bin/security", "find-certificate", "-c", identity) == 0,
