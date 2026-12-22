@@ -15,6 +15,7 @@ import AppKit
 import CoreAudio
 import AudioToolbox
 import AVFoundation
+import CoreImage.CIFilterBuiltins
 import Accelerate
 
 // MARK: - Core Audio helpers
@@ -233,6 +234,16 @@ final class SyncEngine {
     private(set) var sampleRate: Double = 48_000
     var isRunning: Bool { procID != nil }
 
+    // Sharing with a Speaker Room. Touched only on `queue` once audio is running.
+    private var player: RoomPlayer?       // set while playing a room from another computer
+    private var share: RoomShare?
+    private var chunker: ShareChunker?
+    private var written = 0               // frames captured since start
+    private var timeBase: Double?         // host time (ms) at which frame 0 was captured, smoothed
+    private var baseFrames = 0            // extra delay for every speaker, so the Mac waits for the room
+    private var chirp: [Float] = []
+    private var chirpAt = Int.max         // capture position the room's test chirp is mixed in at
+
     init() {
         ring = .allocate(capacity: ringFrames * 2)
         ring.initialize(repeating: 0, count: ringFrames * 2)
@@ -240,10 +251,41 @@ final class SyncEngine {
 
     deinit { stop(); ring.deallocate() }
 
+    /// Start or stop sending captured sound to a room. Takes effect at once and survives restarts.
+    func setShare(_ share: RoomShare?) {
+        queue.sync {
+            self.share = share
+            chunker = nil
+            if share == nil { baseFrames = 0 }
+        }
+    }
+
+    func setBaseDelay(ms: Double) { queue.sync { baseFrames = frames(ms) } }
+
+    /// Play the room's test chirp as if it had been captured at this host time.
+    func playChirp(capturedAt hostMs: Double) {
+        let samples = Chirp.samples(rate: sampleRate)
+        queue.sync {
+            guard let timeBase else { return }
+            chirp = samples
+            chirpAt = Int((hostMs - timeBase) * sampleRate / 1000)
+        }
+    }
+
     private func frames(_ ms: Double) -> Int { min(ringFrames - 1, max(0, Int(ms / 1000 * sampleRate))) }
 
-    func start(uids: [String], delaysMs: [Double], gains: [Float]) throws {
+    /// Runs work on the audio queue, where RoomPlayer lives.
+    func perform(_ work: @escaping () -> Void) { queue.async(execute: work) }
+
+    /// Plays this Mac's sound, or a room's sound when given a player.
+    func start(uids: [String], delaysMs: [Double], gains: [Float], player: RoomPlayer? = nil) throws {
         stop()
+        self.player = player
+        let tapUID = player == nil ? try createTap() : nil
+        try route(uids: uids, delaysMs: delaysMs, gains: gains, tapUID: tapUID)
+    }
+
+    private func createTap() throws -> String {
         guard let me = CA.ownProcessObject() else { throw SyncError("Couldn't identify EchoSync to Core Audio") }
 
         // Tap everything except ourselves, and silence it at its usual output while we play it.
@@ -252,11 +294,14 @@ final class SyncEngine {
         tapDesc.name = "EchoSync Tap"
         tapDesc.isPrivate = true
         tapDesc.muteBehavior = .mutedWhenTapped
-        var st = AudioHardwareCreateProcessTap(tapDesc, &tapID)
+        let st = AudioHardwareCreateProcessTap(tapDesc, &tapID)
         guard st == noErr else { tapID = AudioObjectID(kAudioObjectUnknown); throw SyncError("Couldn't capture system audio", st) }
+        return tapDesc.uuid.uuidString
+    }
 
+    private func route(uids: [String], delaysMs: [Double], gains: [Float], tapUID: String?) throws {
         do {
-            aggregateID = try CA.makeAggregate(subDevices: uids, tapUID: tapDesc.uuid.uuidString)
+            aggregateID = try CA.makeAggregate(subDevices: uids, tapUID: tapUID)
             let ranges = try CA.bufferRanges(aggregate: aggregateID, subDevices: uids, scope: kAudioObjectPropertyScopeOutput)
             sampleRate = CA.value(aggregateID, kAudioDevicePropertyNominalSampleRate, default: 48_000.0)
             let r = UnsafeMutablePointer<Route>.allocate(capacity: uids.count)
@@ -270,9 +315,16 @@ final class SyncEngine {
 
         ring.update(repeating: 0, count: ringFrames * 2)
         writeIndex = 0
+        written = 0
+        timeBase = nil
+        chunker = nil
+        chirpAt = .max
 
-        st = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, queue) { [unowned self] _, input, _, output, _ in
-            self.render(input: input, output: output)
+        var st = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, queue) { [unowned self] now, input, time, output, _ in
+            // Without a tap there is no input, so the cycle's own start time stands in for it.
+            let stamp = time.pointee.mFlags.contains(.hostTimeValid) ? time.pointee : now.pointee
+            let captured = stamp.mFlags.contains(.hostTimeValid) ? RoomShare.ms(stamp.mHostTime) : RoomShare.hostNow()
+            self.render(input: input, capturedAt: captured, output: output)
         }
         guard st == noErr else { procID = nil; stop(); throw SyncError("Couldn't start audio", st) }
         st = AudioDeviceStart(aggregateID, procID)
@@ -301,7 +353,7 @@ final class SyncEngine {
         uids = []
     }
 
-    private func render(input: UnsafePointer<AudioBufferList>, output: UnsafeMutablePointer<AudioBufferList>) {
+    private func render(input: UnsafePointer<AudioBufferList>, capturedAt: Double, output: UnsafeMutablePointer<AudioBufferList>) {
         // The tap's stereo pair is the last two input channels.
         var srcL: Channel?, srcR: Channel?
         var inFrames = 0
@@ -316,31 +368,62 @@ final class SyncEngine {
 
         let out = UnsafeMutableAudioBufferListPointer(output)
         silence(out)
-        guard let routes else { return }
+        guard let routes, routeCount > 0 else { return }
+        if player != nil { inFrames = stereoPair(out, routes[0].range).2 }
 
-        // Write this cycle's audio into the delay line.
+        // Which moment each captured frame belongs to. Smoothed, because cycle times jitter a little.
+        let first = written
+        written += inFrames
+        let measured = capturedAt - Double(first) * 1000 / sampleRate
+        if let base = timeBase, abs(measured - base) < 20 { timeBase = base + (measured - base) * 0.02 } else { timeBase = measured }
+
+        // Write this cycle's audio into the delay line. A room's sound goes in as if it had just been captured.
         let n = ringFrames
         let start = writeIndex
         var w = start
-        for i in 0..<inFrames {
-            ring[2 * w] = srcL.map { $0.ptr[i * $0.stride] } ?? 0
-            ring[2 * w + 1] = srcR.map { $0.ptr[i * $0.stride] } ?? 0
-            w += 1; if w == n { w = 0 }
+        if let player, let timeBase {
+            player.render(frames: inFrames, host: timeBase + Double(first) * 1000 / sampleRate, rate: sampleRate)
+            for i in 0..<inFrames {
+                ring[2 * w] = player.outLeft[i]
+                ring[2 * w + 1] = player.outRight[i]
+                w += 1; if w == n { w = 0 }
+            }
+        } else {
+            for i in 0..<inFrames {
+                ring[2 * w] = srcL.map { $0.ptr[i * $0.stride] } ?? 0
+                ring[2 * w + 1] = srcR.map { $0.ptr[i * $0.stride] } ?? 0
+                w += 1; if w == n { w = 0 }
+            }
         }
         writeIndex = w
+        if let share, let timeBase {
+            if chunker == nil { chunker = ShareChunker(share: share, rate: sampleRate, first: first) }
+            for i in 0..<inFrames {
+                let at = 2 * ((start + i) % n)
+                chunker!.add(ring[at], ring[at + 1])
+            }
+            chunker!.flush(timeBase: timeBase, rate: sampleRate)
+        }
 
         // Each speaker reads it back at its own delay.
         for r in 0..<routeCount {
             let route = routes[r]
             let (dl, dr, frames) = stereoPair(out, route.range)
             guard let dl, let dr else { continue }
-            var ri = start - route.delayFrames
+            let delay = min(n - 1, route.delayFrames + baseFrames)
+            var ri = start - delay
             if ri < 0 { ri += n }
             let g = route.gain
+            let chirpFrom = chirpAt == .max ? Int.min : first - delay - chirpAt   // position in the chirp
             for i in 0..<frames {
                 dl.ptr[i * dl.stride] = ring[2 * ri] * g
                 if dr.ptr != dl.ptr { dr.ptr[i * dr.stride] = ring[2 * ri + 1] * g }
                 else { dl.ptr[i * dl.stride] = (ring[2 * ri] + ring[2 * ri + 1]) * 0.5 * g }
+                if chirpFrom != .min, chirpFrom + i >= 0, chirpFrom + i < chirp.count {
+                    let c = chirp[chirpFrom + i] * 0.8
+                    dl.ptr[i * dl.stride] += c
+                    if dr.ptr != dl.ptr { dr.ptr[i * dr.stride] += c }
+                }
                 ri += 1; if ri == n { ri = 0 }
             }
         }
@@ -559,7 +642,23 @@ final class AppModel: ObservableObject {
     @Published var calibrating = false
     @Published var status = "Not running"
 
+    @Published var sharing = false
+    @Published var shareStatus = AppModel.shareHint
+
+    static let shared = AppModel()
+    static let shareHint = "Play this Mac's sound on every device in the room"
+    let server = RoomServer()
     private let engine = SyncEngine()
+    private var room: RoomShare?
+    private var roomState: RoomState?
+
+    @Published var joined: String?              // name of the room on another computer we're playing
+    @Published var joinStatus = ""
+    let finder = RoomFinder()
+    let updater = Updater()
+    private var listener: RoomListener?
+    private var listening: RoomListener.Status?
+    private var resumeAfterRoom = false
     private var listeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
 
     init() {
@@ -618,8 +717,146 @@ final class AppModel: ObservableObject {
         guard running else { return }
         for uid in engine.uids {
             guard let s = settings[uid] else { continue }
-            engine.set(uid: uid, delayMs: s.delayMs, gain: Float(s.volume * masterVolume))
+            engine.set(uid: uid, delayMs: s.delayMs, gain: gain(s))
         }
+        updateRoomDelay()
+    }
+
+    private func gain(_ s: SpeakerSettings) -> Float {
+        let v = roomState?.volume ?? listening?.volume ?? 1
+        return Float(s.volume * masterVolume * v * v)
+    }
+
+    // MARK: Speaker Room
+
+    /// How long after capture the Mac's own speakers are heard. Auto-match's numbers only hold for the
+    /// set of speakers they were measured with: a Bluetooth speaker in the mix slows the others down too.
+    private var ownLag: Double {
+        let current = Set(selected.map(\.uid)), measured = Set(settings.filter { $0.value.latencyMs != nil }.keys)
+        return selected.compactMap { d in
+            guard let s = settings[d.uid] else { return nil }
+            return s.delayMs + (current == measured ? s.latencyMs! : d.isBluetooth ? 300 : 50)
+        }.max() ?? 50
+    }
+
+    private func updateRoomDelay() {
+        if let player = listener?.player {
+            let own = ownLag, lag = listening?.lag ?? 0
+            engine.perform {
+                guard player.ownLag != own || player.lag != lag else { return }
+                (player.ownLag, player.lag) = (own, lag)
+                player.resync()
+            }
+        }
+        guard let roomState else { return }
+        engine.setBaseDelay(ms: roomState.delay - ownLag - roomState.lag)
+    }
+
+    func setSharing(_ on: Bool) {
+        guard on != sharing else { return }
+        guard on else { return endSharing(Self.shareHint) }
+        if listener != nil {                    // sharing needs this Mac's own sound back
+            dropRoom()
+            if running { start() }
+        }
+        sharing = true
+        shareStatus = "Connecting to the room…"
+        Task {
+            let up = await server.start()
+            guard sharing, room == nil else { return }      // switched off again meanwhile
+            if up { beginSharing() } else { endSharing("The room isn't running.") }
+        }
+    }
+
+    private func beginSharing() {
+        if !running { start() }
+        guard running else { return endSharing(status) }
+        let share = RoomShare()
+        share.onState = { [weak self, weak share] state in
+            guard let self, self.room === share else { return }
+            self.roomState = state
+            self.pushToEngine()
+            self.shareStatus = Self.liveStatus(state)
+        }
+        share.onChirp = { [weak self] heardAt in
+            guard let self, let state = self.roomState else { return }
+            // The lag setting is what's being measured, so take it back out.
+            self.engine.playChirp(capturedAt: heardAt - state.delay + state.lag)
+        }
+        share.onEnd = { [weak self, weak share] reason in
+            guard let self, self.room === share else { return }
+            self.endSharing(reason)
+        }
+        room = share
+        attachShare()
+    }
+
+    /// "Live on iPhone, Kitchen iPad and 2 more, 0.9 s behind"
+    static func liveStatus(_ state: RoomState) -> String {
+        var names = state.listeners
+        guard !names.isEmpty else { return "Live. Join from another device to hear it there." }
+        if names.count > 4 { names = names.prefix(3) + ["\(names.count - 3) more"] }
+        let list = names.count == 1 ? names[0] : names.dropLast().joined(separator: ", ") + " and " + names.last!
+        return "Live on \(list), \(String(format: "%.1f", state.delay / 1000)) s behind"
+    }
+
+    private func attachShare() {
+        guard let room else { return }
+        engine.setShare(room)
+        room.start(name: Host.current().localizedName ?? "Mac", rate: engine.sampleRate)
+        updateRoomDelay()
+    }
+
+    // MARK: Playing a room from another computer
+
+    func join(_ name: String, address: String) {
+        if sharing { endSharing(Self.shareHint) }
+        resumeAfterRoom = listener == nil ? running : resumeAfterRoom
+        dropRoom()
+        let l = RoomListener { [engine] work in engine.perform(work) }
+        l.onStatus = { [weak self, weak l] status in
+            guard let self, self.listener === l else { return }
+            self.listening = status
+            self.joinStatus = status.text
+            self.pushToEngine()
+        }
+        l.onEnd = { [weak self, weak l] reason in
+            guard let self, self.listener === l else { return }
+            self.leaveRoom(reason)
+        }
+        (listener, joined, joinStatus) = (l, name, "Connecting…")
+        start()
+        guard running else { return leaveRoom(status) }
+        l.start(address: address)
+    }
+
+    func leaveRoom(_ message: String = "") {
+        dropRoom()
+        if resumeAfterRoom { start() } else { stop() }
+        joinStatus = message
+    }
+
+    private func dropRoom() {
+        listener?.stop()
+        (listener, listening, joined, joinStatus) = (nil, nil, nil, "")
+    }
+
+    /// Starts or stops the room itself.
+    func setRoom(_ on: Bool) {
+        if on { Task { _ = await server.start() } } else {
+            if sharing { endSharing(Self.shareHint) }
+            server.stop()
+        }
+    }
+
+    private func endSharing(_ message: String) {
+        room?.stop()
+        room = nil
+        roomState = nil
+        engine.setShare(nil)
+        sharing = false
+        shareStatus = message
+        pushToEngine()
     }
 
     func start() {
@@ -628,16 +865,22 @@ final class AppModel: ObservableObject {
         let s = sel.map { settings[$0.uid]! }
         do {
             try engine.start(uids: sel.map(\.uid), delaysMs: s.map(\.delayMs),
-                             gains: s.map { Float($0.volume * masterVolume) })
+                             gains: s.map(gain), player: listener?.player)
             running = true
+            attachShare()
+            updateRoomDelay()
             status = "Playing on \(sel.count) speaker\(sel.count == 1 ? "" : "s")"
         } catch {
             running = false
+            if sharing { endSharing(Self.shareHint) }
+            dropRoom()
             status = error.localizedDescription
         }
     }
 
     func stop() {
+        if sharing { endSharing(Self.shareHint) }
+        dropRoom()
         running = false
         engine.stop()
         status = "Not running"
@@ -699,6 +942,7 @@ final class AppModel: ObservableObject {
         let lat = latencies.map { $0! }
         let delays = Alignment.delays(latencies: lat)
         var s = settings
+        for uid in s.keys { s[uid]?.latencyMs = nil }   // measured with other speakers, so no longer true
         for (i, dev) in sel.enumerated() {
             s[dev.uid]?.latencyMs = lat[i].rounded()
             s[dev.uid]?.delayMs = delays[i]
@@ -1105,6 +1349,214 @@ struct HelpView: View {
     }
 }
 
+/// A QR code with sharp edges and the white border scanners need.
+struct QRCode: View {
+    let text: String
+
+    static func image(_ text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let small = filter.outputImage?.transformed(by: .init(scaleX: 12, y: 12)),
+              let image = CIContext().createCGImage(small, from: small.extent) else { return nil }
+        return NSImage(cgImage: image, size: small.extent.size)
+    }
+
+    var body: some View {
+        if let image = Self.image(text) {
+            Image(nsImage: image).interpolation(.none).resizable().scaledToFit()
+                .frame(width: 176, height: 176)
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white))
+                .accessibilityLabel("QR code for \(text)")
+        }
+    }
+}
+
+struct RoomCard: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var server: RoomServer
+    @ObservedObject var finder: RoomFinder
+    @State private var copied = false
+    @State private var typing = false
+    @State private var showCode = false
+    @AppStorage("roomAddress") private var typed = ""
+
+    private var detail: (text: String, color: Color) {
+        switch server.state {
+        case .off: ("Let PCs, iPads and phones on your Wi-Fi play along", Palette.muted)
+        case .starting(let step): (step, Palette.peach)
+        case .running(let address, let ours): (ours ? address : "\(address), started outside EchoSync", Palette.mint)
+        case .failed(let reason): (reason, Palette.peach)
+        }
+    }
+
+    private var address: String? { if case .running(let a, _) = server.state { a } else { nil } }
+    private var stoppable: Bool { if case .running(_, false) = server.state { false } else { true } }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            row("Speaker Room", detail.text, detail.color, icon: "dot.radiowaves.left.and.right", on: server.isOn) {
+                if let address {
+                    Button { withAnimation(.easeOut(duration: 0.18)) { showCode.toggle() } } label: {
+                        Image(systemName: "qrcode").foregroundStyle(showCode ? Palette.accent : Palette.muted)
+                    }
+                    .buttonStyle(IconButtonStyle()).help(showCode ? "Hide the QR code" : "Show a QR code to scan")
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString("http://\(address)", forType: .string)
+                        copied = true
+                        Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+                    } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
+                        .buttonStyle(IconButtonStyle()).help("Copy the address for other devices")
+                    Button { NSWorkspace.shared.open(URL(string: "http://localhost:8765")!) } label: {
+                        Image(systemName: "arrow.up.right")
+                    }
+                    .buttonStyle(IconButtonStyle()).help("Open the room in your browser")
+                }
+                SoftSwitch(isOn: Binding(get: { server.isOn }, set: { model.setRoom($0) }))
+                    .allowsHitTesting(stoppable).opacity(stoppable ? 1 : 0.45)
+                    .help(stoppable ? "Start or stop the room" : "Stop it where you started it")
+            }
+            if showCode, let address {
+                VStack(spacing: 8) {
+                    QRCode(text: "http://\(address)")
+                    Text("Scan with a phone or tablet on the same Wi-Fi")
+                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                }
+                .frame(maxWidth: .infinity)
+                .transition(.opacity)
+            }
+            Rectangle().fill(Palette.border).frame(height: 1)
+            row("Share Mac audio", model.shareStatus, Palette.muted, icon: "music.note", on: model.sharing) {
+                SoftSwitch(isOn: Binding(get: { model.sharing }, set: { model.setSharing($0) }))
+                    .allowsHitTesting(!model.calibrating).opacity(model.calibrating ? 0.45 : 1)
+            }
+            Rectangle().fill(Palette.border).frame(height: 1)
+            joining
+        }
+        .card()
+        .animation(.easeInOut(duration: 0.2), value: server.state)
+        .task {                                             // only while the panel is open
+            while !Task.isCancelled {
+                await server.refresh()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        .onAppear { finder.start() }
+        .onDisappear { finder.stop() }
+    }
+
+    private var others: [RoomFinder.Room] { finder.rooms.filter { $0.name != server.announcedName } }
+
+    private var hint: String {
+        if !model.joinStatus.isEmpty { return model.joinStatus }
+        return others.isEmpty ? "Looking for rooms on your network. For one on a PC, type its address."
+            : "Play a room from another Mac on these speakers"
+    }
+
+    @ViewBuilder private var joining: some View {
+        if let room = model.joined {
+            row(room, model.joinStatus, Palette.mint, icon: "headphones", on: true) {
+                SoftSwitch(isOn: Binding(get: { true }, set: { _ in model.leaveRoom() })).help("Leave this room")
+            }
+        } else {
+            row("Join another room", hint, model.joinStatus.isEmpty ? Palette.muted : Palette.peach, icon: "headphones", on: false) {
+                Button { withAnimation(.easeOut(duration: 0.15)) { typing.toggle() } } label: { Image(systemName: "keyboard") }
+                    .buttonStyle(IconButtonStyle()).help("Type a room's address")
+            }
+            ForEach(others) { room in
+                HStack {
+                    Text(room.name).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.text).lineLimit(1)
+                    Spacer()
+                    joinButton { model.join(room.name, address: room.address) }
+                }
+                .padding(.leading, 42)
+            }
+            if typing {
+                HStack(spacing: 8) {
+                    TextField("192.168.0.5:8765", text: $typed)
+                        .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced)).foregroundStyle(Palette.text)
+                        .padding(.horizontal, 9).padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Palette.bg))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
+                        .onSubmit(joinTyped)
+                    joinButton(joinTyped).disabled(Self.address(typed) == nil)
+                }
+                .padding(.leading, 42)
+            }
+        }
+    }
+
+    private func joinTyped() {
+        if let address = Self.address(typed) { model.join(address, address: address) }
+    }
+
+    private func joinButton(_ action: @escaping () -> Void) -> some View {
+        Button("Join", action: action)
+            .buttonStyle(.plain).font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.accent)
+            .disabled(model.calibrating)
+    }
+
+    /// "http://192.168.0.5:8765/" and "192.168.0.5" both become "192.168.0.5:8765".
+    static func address(_ typed: String) -> String? {
+        let text = typed.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty, let c = URLComponents(string: text.contains("://") ? text : "http://" + text),
+              let host = c.host, !host.isEmpty else { return nil }
+        return "\(host):\(c.port ?? 8765)"
+    }
+
+    private func row(_ title: String, _ detail: String, _ color: Color, icon: String, on: Bool,
+                     @ViewBuilder controls: () -> some View) -> some View {
+        HStack(spacing: 10) {
+            IconTile(systemName: icon, on: on, tint: Palette.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text)
+                Text(detail).font(.system(size: 11)).foregroundStyle(color)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 4) { controls() }
+        }
+    }
+}
+
+/// Version in the footer, and the update offer when there is one.
+struct UpdateRow: View {
+    @ObservedObject var updater: Updater
+
+    var body: some View {
+        switch updater.state {
+        case .available(let update):
+            HStack(spacing: 10) {
+                Text("Version \(update.version) is out").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.text)
+                link("What's new", Palette.muted) { NSWorkspace.shared.open(update.page) }
+                link("Update", Palette.accent) { Task { await updater.install(update) } }
+                    .help("Downloads it, then reopens EchoSync. Sound stops for a few seconds.")
+            }
+        case .installing(let step): note(step, Palette.peach)
+        case .checking: note("Checking for updates…", Palette.muted)
+        case .failed(let reason): link(reason, Palette.peach) { check() }.help("Click to try again")
+        case .current: note("v\(updater.version) is the newest", Palette.muted)
+        case .idle: link("v\(updater.version)", Palette.muted) { check() }.help("Check for updates")
+        }
+    }
+
+    private func check() { Task { await updater.check() } }
+
+    private func note(_ text: String, _ color: Color) -> some View {
+        Text(text).font(.system(size: 11)).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func link(_ text: String, _ color: Color, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text).font(.system(size: 11, weight: .medium)).foregroundStyle(color)
+                .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @State private var showHelp = false
@@ -1173,6 +1625,8 @@ struct ContentView: View {
             .padding(.horizontal, 4).padding(.vertical, 6)
             .help("Volume for all speakers")
 
+            RoomCard(model: model, server: model.server, finder: model.finder)
+
             // Actions
             HStack(spacing: 10) {
                 Button {
@@ -1215,7 +1669,7 @@ struct ContentView: View {
 
             Rectangle().fill(Palette.border).frame(height: 1).padding(.top, 2)
             HStack {
-                Text("v1.0").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted.opacity(0.7))
+                UpdateRow(updater: model.updater)
                 Spacer()
                 Button { model.stop(); NSApp.terminate(nil) } label: {
                     HStack(spacing: 4) {
@@ -1237,9 +1691,28 @@ struct ContentView: View {
     }
 }
 
+/// Handles echosync://share, which the Speaker Room page opens.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Task {
+            while true {
+                await AppModel.shared.updater.checkDaily()
+                try? await Task.sleep(for: .seconds(3600))
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { AppModel.shared.server.stop() }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if urls.contains(where: { $0.host() == "share" }) { AppModel.shared.setSharing(true) }
+    }
+}
+
 @main
 struct EchoSyncApp: App {
-    @StateObject private var model = AppModel()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var model = AppModel.shared
 
     var body: some Scene {
         MenuBarExtra {

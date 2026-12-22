@@ -16,6 +16,13 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
+      - name: Check the version
+        run: |
+          grep -qx "VERSION = \"$(cat VERSION)\"" app/bluetooth_lag_sync.py || { echo "VERSION and app/bluetooth_lag_sync.py differ"; exit 1; }
+          # EchoSync compares its own version with the release's tag, so they must be the same.
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$(cat VERSION)" ]]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match VERSION $(cat VERSION)"; exit 1
+          fi
       - name: Toolchain
         run: swift --version
       - name: Build EchoSync.app (Apple Silicon + Intel)
@@ -98,10 +105,35 @@ jobs:
           name: BluetoothLagSync-Windows
           path: BluetoothLagSync-Windows.exe
 
+  room:
+    name: Speaker Room (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r server/requirements.txt
+      - run: python server/tests/test_room.py
+      - name: Package
+        if: runner.os == 'Linux'
+        run: |
+          mkdir speaker-room
+          cp -r server/room_server.py server/static server/requirements.txt server/start.* speaker-room/
+          zip -r speaker-room.zip speaker-room
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux'
+        with:
+          name: speaker-room
+          path: speaker-room.zip
+
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, linux, windows]
+    needs: [macos, linux, windows, room]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -117,6 +149,6 @@ jobs:
         run: |
           ls -la dist
           gh release create "$GITHUB_REF_NAME" \
-            dist/EchoSync-macOS.zip dist/bluetooth-lag-sync-linux.tar.gz dist/BluetoothLagSync-Windows.exe \
+            dist/EchoSync-macOS.zip dist/bluetooth-lag-sync-linux.tar.gz dist/BluetoothLagSync-Windows.exe dist/speaker-room.zip \
             --title "Bluetooth Lag Sync $GITHUB_REF_NAME" \
             --notes-file .github/release-notes.md

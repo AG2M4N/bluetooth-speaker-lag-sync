@@ -51,7 +51,7 @@ except ImportError:  # reported nicely in main()
     np = None
 
 APP = "bluetooth-lag-sync"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 VSINK = "bt_lag_sync"
 VSINK_DESC = "Bluetooth-Lag-Sync"
 RATE = 48_000

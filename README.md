@@ -11,6 +11,8 @@ Bluetooth speakers play 150–400 ms after a computer's own speakers. That's why
   <img src="docs/screenshots/macos.png" width="360" alt="Bluetooth Lag Sync">
 </p>
 
+**Speaker Room** goes further: run it on one computer and every PC, iPad and phone on your Wi-Fi can join from the browser and play together. [See below](#speaker-room-pcs-ipads-and-phones-together).
+
 ## Features
 
 - 🔊 **Any mix of speakers:** built-in, Bluetooth (Echo, etc.), USB, HDMI, each with its own delay and volume
@@ -38,6 +40,8 @@ Grab the latest build from **[Releases](https://github.com/AG2M4N/bluetooth-spea
    xattr -dr com.apple.quarantine /Applications/EchoSync.app
    ```
 3. Click the speaker icon in the menu bar. Allow **audio capture** (to play your Mac's sound) and **microphone** (for Auto-match) when asked.
+
+**Updates:** EchoSync checks GitHub once a day and offers new versions at the bottom of its panel. Click **Update** to install one, or click the version number to check now. Nothing is installed without your click.
 
 ### Windows
 
@@ -85,6 +89,29 @@ On Windows, run the same options with `python app\bluetooth_lag_sync.py` from a 
 
 > Volume keys: on Linux and Windows they work as usual. The Mac app has its own sliders instead.
 
+## Speaker Room: PCs, iPads and phones together
+
+A small server for your own network. Nothing goes to the internet, and the other devices install nothing.
+
+1. Start it on one computer (needs [Python 3.9+](https://www.python.org/downloads/); the first run sets itself up):
+   - **Mac:** turn on **Speaker Room** in EchoSync's menu bar panel, or double-click `server/start.command`
+   - **Windows:** double-click `server/start.bat`
+   - **Linux:** run `server/start.sh`
+2. On each other device, scan the QR code (on the room page, or the QR button in EchoSync's panel) or open the address it shows, and tap **Join and play here**.
+3. Choose what to play:
+   - **Songs:** press **Add songs** on any device (MP3, AAC, WAV, FLAC and more, up to 15 minutes each).
+   - **Anything on a Mac** (Spotify, YouTube, games): press **Share Mac audio** on the Mac running the room, or turn on **Share Mac audio** in EchoSync. It starts the room too if needed. The Mac's own speakers wait for the other devices, so everything stays together.
+   - **On another Mac with EchoSync:** no browser needed. Under **Join another room** in its panel, pick the room, or type the address of a room on a PC. It plays through EchoSync, so that Mac's own Bluetooth speakers stay in sync too.
+4. For Bluetooth speakers and leftover lag, pause the music and press **Auto-sync** on the computer running the room, opened as `http://localhost:8765`. Its microphone listens to each device and sets the lag. Browsers don't allow the microphone on the other devices' addresses.
+
+Good to know:
+
+- Shared sound runs about a second behind, so it suits music, not watching video on the Mac.
+- iPads and iPhones must keep the page open and the screen on. Set **Auto-Lock** to **Never** while playing.
+- Each device appears once and keeps its name, volume and lag, even in another browser. If two browsers on it are open, the last one to join plays. Click a name to rename it.
+- Anyone on your network can join and control the room. Songs are deleted when the server stops.
+- If a device can't connect, allow Python through the firewall on the computer running the room, and check that guest Wi-Fi isn't keeping devices apart.
+
 ## How it works
 
 | | macOS | Windows | Linux |
@@ -107,6 +134,8 @@ cd macos
 open EchoSync.app
 ```
 
+macOS asks for audio and microphone access again after every rebuild unless the app is signed with a certificate it knows. To avoid that, make a self-signed **Code Signing** certificate named `EchoSync Local Signing` in Keychain Access (Certificate Assistant). `build.sh` and EchoSync's updater use it when it's there.
+
 **Windows:**
 
 ```bash
@@ -125,19 +154,29 @@ pyinstaller --onefile --windowed --name BluetoothLagSync --collect-all soundcard
 python3 app/bluetooth_lag_sync.py --selftest          # signal processing, no audio needed
 python3 app/tests/test_windows_engine.py              # Windows audio engine with simulated devices
 dbus-run-session -- app/tests/integration_test.sh     # end-to-end on a real PipeWire server (Linux)
+python3 server/tests/test_room.py                     # Speaker Room server
+python3 server/tests/test_sync.py                     # songs in sync across real browsers (needs playwright)
+python3 server/tests/test_live.py                     # live sound and Auto-sync (needs playwright and numpy)
 ```
 
-GitHub Actions builds the Mac app and the Windows `.exe` and runs every test on each push. Pushing a `v*` tag publishes a release with all three downloads.
+GitHub Actions builds the Mac app and the Windows `.exe` and runs every test on each push. To release, set the new number in `VERSION` and `app/bluetooth_lag_sync.py`, then push a matching `v*` tag. That publishes all the downloads, and EchoSync offers the update.
 
 ## Project layout
 
 ```
 macos/main.swift                  the whole Mac app (audio engine, auto-match, SwiftUI panel)
+macos/Updater.swift               updates EchoSync from GitHub releases
+macos/RoomServer.swift            starts and stops the bundled Speaker Room server
+macos/RoomListener.swift          plays a room from another computer on this Mac's speakers
+macos/RoomFinder.swift            finds rooms on the network (Bonjour)
+macos/RoomShare.swift             sends the Mac's sound to a Speaker Room
 macos/build.sh                    builds and signs EchoSync.app
 macos/tools/screenshot.sh         regenerates the README screenshot
 app/bluetooth_lag_sync.py         Linux + Windows app (PipeWire and WASAPI engines, auto-match, window, CLI)
 app/install.sh                    Linux per-user install + app-menu entry
 app/requirements-windows.txt      Windows Python dependencies
 app/tests/                        Windows engine tests and the Linux end-to-end test
+server/room_server.py             Speaker Room server
+server/static/                    the page every device opens (clock sync, playback, live sound, Auto-sync)
 .github/workflows/build.yml       CI builds, tests and releases
 ```
