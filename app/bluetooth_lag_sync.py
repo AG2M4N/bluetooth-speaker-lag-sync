@@ -51,7 +51,7 @@ except ImportError:  # reported nicely in main()
     np = None
 
 APP = "bluetooth-lag-sync"
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 VSINK = "bt_lag_sync"
 VSINK_DESC = "Bluetooth-Lag-Sync"
 RATE = 48_000
@@ -814,21 +814,22 @@ else:
                      Speaker("bluez_output.08_6A_E5_0A_4C_81.1", "Echo Dot-2HA", "bluetooth")]
     DEMO_REFERENCE = None
 
-# Near-black with a hint of green, thin borders, GitHub-style green accents
-# (same palette as the Mac app).
+# Black, with flat blocks of one bold colour at a time (same look as the Mac app and the room page).
 THEMES = {
-    "dark": dict(bg="#0b0f0d", card="#111614", card_hi="#151b18", border="#232b27", border_hi="#34403a",
-                 text="#e6edf3", muted="#8b949e", track="#232b27", knob="#f0f3f6",
-                 accent="#3fb950", accent_hi="#56d364",
-                 primary="#238636", primary_hi="#2ea043", on_primary="#ffffff",
-                 ok="#3fb950", warn="#d29922", danger="#da3633", danger_hi="#f85149",
-                 button="#161b19", button_hi="#1c2320", soft="#0f1412", lagbar="#3a443f"),
-    "light": dict(bg="#ffffff", card="#f6f8fa", card_hi="#f1f4f7", border="#d0d7de", border_hi="#afb8c1",
-                  text="#1f2328", muted="#656d76", track="#d8dee4", knob="#ffffff",
-                  accent="#1a7f37", accent_hi="#116329",
-                  primary="#1f883d", primary_hi="#1a7f37", on_primary="#ffffff",
-                  ok="#1a7f37", warn="#9a6700", danger="#cf222e", danger_hi="#a40e26",
-                  button="#f6f8fa", button_hi="#eef1f4", soft="#eaeef2", lagbar="#afb8c1"),
+    "dark": dict(bg="#0b0b0b", card="#161616", card_hi="#1c1c1c", border="#161616", border_hi="#2d2d2d",
+                 text="#f4f4f2", muted="#929290", track="#3c3c3b", knob="#f4f4f2",
+                 accent="#f7eb67", accent_hi="#fff59a",
+                 primary="#f7eb67", primary_hi="#fff38a", primary_edge="#b5a93a", on_primary="#0b0b0b",
+                 ok="#9bd0a4", warn="#e394ac", danger="#ffffff", danger_hi="#f4f4f2", danger_edge="#8a8a88",
+                 button="#333333", button_hi="#3d3d3d", button_edge="#1f1f1f", tile="#292929",
+                 soft="#292929", lagbar="#929290"),
+    "light": dict(bg="#f4f4f2", card="#ffffff", card_hi="#ffffff", border="#ffffff", border_hi="#d8d8d5",
+                  text="#0b0b0b", muted="#6b6b69", track="#cfcfcc", knob="#0b0b0b",
+                  accent="#564fd6", accent_hi="#453eb8",
+                  primary="#564fd6", primary_hi="#635ce0", primary_edge="#332d8f", on_primary="#ffffff",
+                  ok="#2f7a3d", warn="#b0476a", danger="#0b0b0b", danger_hi="#2a2a2a", danger_edge="#8a8a88",
+                  button="#e6e6e3", button_hi="#dededa", button_edge="#b9b9b5", tile="#e6e6e3",
+                  soft="#e6e6e3", lagbar="#9a9a97"),
 }
 
 
@@ -879,17 +880,18 @@ def gui(cfg, path, demo=False):
     families = set(tkfont.families(root))
     FAM = next((f for f in ("Inter", "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Cantarell", "Ubuntu", "Noto Sans", "DejaVu Sans",
                             "Helvetica Neue", "Helvetica") if f in families), "TkDefaultFont")
-    MONO = next((f for f in ("JetBrains Mono", "SF Mono", "Cascadia Mono", "Consolas", "DejaVu Sans Mono",
-                             "Menlo", "Courier New") if f in families), "TkFixedFont")
-    F = {"title": (FAM, 14, "bold"), "name": (FAM, 11, "bold"), "body": (FAM, 10), "small": (FAM, 9),
-         "tiny": (MONO, 8, "bold"), "label": (MONO, 9), "value": (FAM, 10, "bold"), "button": (FAM, 10, "bold")}
+    SERIF = next((f for f in ("New York", "Cambria", "Noto Serif", "DejaVu Serif", "Georgia", "Times New Roman")
+                  if f in families), FAM)
+    F = {"title": (SERIF, 16), "name": (FAM, 11, "bold"), "body": (FAM, 10), "small": (FAM, 9),
+         "tiny": (FAM, 8, "bold"), "label": (FAM, 8, "bold"), "value": (FAM, 10, "bold"), "button": (FAM, 10, "bold")}
     W = 380  # content width
 
-    def rrect(cv, x1, y1, x2, y2, r, **kw):
-        r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
-        pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
-               x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
-        return cv.create_polygon(pts, smooth=True, **kw)
+    def rect(cv, x1, y1, x2, y2, **kw):
+        return cv.create_rectangle(x1, y1, x2, y2, **{"width": 0, **kw})
+
+    def spaced(text):
+        """Small capitals with a little air between them; Tk has no letter spacing."""
+        return "\u200a\u200a".join(text)
 
     class Animated:
         """Mixin: run one tween at a time on a widget (~60 fps, ease-out)."""
@@ -948,16 +950,11 @@ def gui(cfg, path, demo=False):
             self.delete("all")
             P, w, y, p = self.P, self._width(), 12, self.PAD
             x = p + (w - 2 * p) * (self.value - self.lo) / (self.hi - self.lo)
-            self.create_line(p, y, w - p, y, fill=P["track"], width=4, capstyle="round")
-            if x > p + 0.5:
-                self.create_line(p, y, x, y, fill=P["accent"], width=4, capstyle="round")
-            if self.glow > 0.01:
-                g = self.r + 6 * self.glow
-                self.create_oval(x - g, y - g, x + g, y + g, outline="",
-                                 fill=mix(self["bg"], P["accent"], 0.35 * self.glow))
-            r = self.r
-            self.create_oval(x - r, y - r + 1, x + r, y + r + 1, fill=mix(self["bg"], "#000000", 0.5), outline="")
-            self.create_oval(x - r, y - r, x + r, y + r, fill=P["knob"], outline=mix(P["knob"], P["border_hi"], 0.9))
+            color = P["accent"] if self.glow > 0.5 else P["knob"]
+            rect(self, p, y - 1, w - p, y + 1, fill=P["track"])
+            rect(self, p, y - 1, x, y + 1, fill=color)
+            r = self.r - 0.5
+            rect(self, round(x - r), round(y - r), round(x + r), round(y + r), fill=color)
 
         def _press(self, e):
             self.dragging = True
@@ -1000,10 +997,9 @@ def gui(cfg, path, demo=False):
         def draw(self):
             self.delete("all")
             P = self.P
-            rrect(self, 1, 1, 37, 21, 10, fill=mix(P["track"], P["primary"], self.pos), outline="")
-            x = 11 + 16 * self.pos
-            self.create_oval(x - 8, 4, x + 8, 20, fill=mix(self["bg"], "#000000", 0.4), outline="")
-            self.create_oval(x - 8, 3, x + 8, 19, fill=P["knob"], outline=mix(P["knob"], P["border_hi"], 0.5))
+            rect(self, 0, 1, 38, 21, fill=mix(P["tile"], P["accent"], self.pos))
+            x = 4 + 16 * self.pos
+            rect(self, x, 4, x + 14, 18, fill=mix(P["muted"], P["on_primary"], self.pos))
 
         def _click(self, _):
             if not self.enabled:
@@ -1018,7 +1014,7 @@ def gui(cfg, path, demo=False):
             self.tween(180, step, done=lambda: self.command(self.on))
 
     class Button(tk.Canvas, Animated):
-        """Rounded button with a hover fade. kind: primary | danger | secondary | icon."""
+        """Slab button with a hover fade. kind: primary | danger | secondary | icon."""
 
         def __init__(self, master, P, text, command, bg, kind="secondary", height=36, width=None, font=None):
             self.P, self.text, self.command, self.kind = P, text, command, kind
@@ -1068,22 +1064,28 @@ def gui(cfg, path, demo=False):
             h = self.h if self.enabled else 0.0
             w = self.winfo_width() if self.winfo_width() > 1 else int(self["width"])
             hh = int(self["height"])
-            base, hover, fg, outline = {
-                "primary": (P["primary"], P["primary_hi"], P["on_primary"], ""),
-                "danger": (P["danger"], P["danger_hi"], P["on_primary"], ""),
-                "secondary": (P["button"], P["button_hi"], P["text"], mix(P["border"], P["border_hi"], h)),
-                "icon": (bg, P["button_hi"], mix(P["muted"], P["text"], h), ""),
+            base, hover, fg, edge = {
+                "primary": (P["primary"], P["primary_hi"], P["on_primary"], P["primary_edge"]),
+                "danger": (P["danger"], P["danger_hi"], P["bg"], P["danger_edge"]),
+                "secondary": (P["button"], P["button_hi"], P["text"], P["button_edge"]),
+                "icon": (bg, P["tile"], mix(P["muted"], P["text"], h), ""),
             }[self.kind]
             fill = mix(base, hover, h)
-            if self.pressed and self.enabled:
-                fill = mix(fill, bg, 0.25)
             if not self.enabled:
-                fg = P["muted"]
-                if self.kind in ("primary", "danger"):
-                    fill = mix(base, bg, 0.6)
-            inset = 1.5 if self.pressed and self.enabled else 1
-            rrect(self, inset, inset, w - inset, hh - inset, 6, fill=fill, outline=outline)
-            self.create_text(w / 2, hh / 2, text=self.text, fill=fg, font=self.font)
+                fill, fg, edge = mix(base, bg, 0.6), P["muted"], mix(edge, bg, 0.6) if edge else ""
+            down = self.pressed and self.enabled
+            if self.kind == "icon":
+                if down:
+                    fill, fg = P["accent"], P["on_primary"]
+                rect(self, 0, 0, w, hh, fill=fill)
+                self.create_text(w / 2, hh / 2, text=self.text, fill=fg, font=self.font)
+                return
+            # A solid slab with a visible edge that sinks when pressed
+            d, k = 4, 3 if down else 0
+            fw, fh = w - d, hh - d
+            self.create_polygon(k, fh + k, fw + k, fh + k, fw + k, k, w, d, w, hh, d, hh, fill=edge, outline="")
+            rect(self, k, k, fw + k, fh + k, fill=fill)
+            self.create_text(k + fw / 2, k + fh / 2, text=self.text, fill=fg, font=self.font)
 
     class Pill(tk.Canvas):
         """Status badge; its dot pulses while playing or matching."""
@@ -1095,7 +1097,7 @@ def gui(cfg, path, demo=False):
 
         def show(self, text, color, pulsing):
             self.text, self.color = text, color
-            self.configure(width=tkfont.Font(root, font=F["tiny"]).measure(text) + 34)
+            self.configure(width=tkfont.Font(root, font=F["tiny"]).measure(spaced(text)) + 26)
             if pulsing and not self.pulsing:
                 self.pulsing = True
                 self._tick()
@@ -1114,23 +1116,24 @@ def gui(cfg, path, demo=False):
 
         def draw(self):
             self.delete("all")
-            P, w = self.P, int(self["width"])
-            fill = mix(self["bg"], self.color, 0.12)
-            rrect(self, 1, 1, w - 1, 23, 6, fill=fill, outline=mix(self["bg"], self.color, 0.35))
+            fill = self["bg"]
             cx, cy = 14, 12
             if self.pulsing:
                 r = 3 + 6 * self.phase
                 self.create_oval(cx - r, cy - r, cx + r, cy + r, outline="",
                                  fill=mix(fill, self.color, 0.55 * (1 - self.phase)))
             self.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill=self.color, outline="")
-            self.create_text(23, 12, text=self.text, anchor="w", fill=self.color, font=F["tiny"])
+            self.create_text(23, 12, text=spaced(self.text), anchor="w", fill=self.color, font=F["tiny"])
+
+    class Bars(tk.Canvas, Animated):
+        """Timing bars. They animate on their own, so hovering over their card can't stop them halfway."""
 
     class Card(tk.Canvas, Animated):
-        """Rounded card. Put widgets in .inner; the border brightens on hover."""
+        """Flat card. Put widgets in .inner; the border brightens on hover."""
 
-        def __init__(self, master, P, pad=12, radius=8):
+        def __init__(self, master, P, pad=12):
             super().__init__(master, bg=P["bg"], highlightthickness=0, bd=0, height=40)
-            self.P, self.pad, self.radius, self.h = P, pad, radius, 0.0
+            self.P, self.pad, self.h = P, pad, 0.0
             self.inner = tk.Frame(self, bg=P["card"])
             self.win = self.create_window(pad, pad, window=self.inner, anchor="nw")
             self.inner.bind("<Configure>", self._fit)
@@ -1151,8 +1154,8 @@ def gui(cfg, path, demo=False):
             self.itemconfigure(self.win, width=w - 2 * self.pad)
             self.delete("shape")
             P = self.P
-            rrect(self, 1, 1, w - 1, h - 1, self.radius, fill=P["card"],
-                  outline=mix(P["border"], P["border_hi"], self.h), tags="shape")
+            self.create_rectangle(0, 0, w - 1, h - 1, fill=P["card"], width=1,
+                                  outline=mix(P["border"], P["border_hi"], self.h), tags="shape")
             self.tag_lower("shape")
 
         def _leave(self, _):
@@ -1171,23 +1174,24 @@ def gui(cfg, path, demo=False):
             self.tween(200, step)
 
     def badge(master, P, text, bg):
-        w = tkfont.Font(root, font=F["tiny"]).measure(text) + 16
+        w = tkfont.Font(root, font=F["tiny"]).measure(spaced(text)) + 4
         cv = tk.Canvas(master, width=w, height=20, bg=bg, highlightthickness=0, bd=0)
-        rrect(cv, 1, 1, w - 1, 19, 5, fill=mix(bg, P["accent"], 0.1), outline=mix(bg, P["accent"], 0.4))
-        cv.create_text(w / 2, 10, text=text, fill=P["accent"], font=F["tiny"])
+        cv.create_text(w / 2, 10, text=spaced(text), fill=P["muted"], font=F["tiny"])
         return cv
 
     def icon_tile(master, P, kind, bg, on=True, size=32):
-        """Rounded tile with a little line-drawn speaker / laptop icon."""
+        """Flat tile with a little line-drawn speaker / laptop icon."""
         cv = tk.Canvas(master, width=size, height=size, bg=bg, highlightthickness=0, bd=0)
-        col = (P["accent"] if kind == "logo" else P["text"]) if on else P["muted"]
-        rrect(cv, 1, 1, size - 1, size - 1, 6, fill=P["bg"], outline=P["border"])
+        col = P["bg"] if on else P["muted"]
+        if kind == "logo":
+            col = P["on_primary"]
+        rect(cv, 0, 0, size, size, fill=P["accent"] if kind == "logo" else P["text"] if on else P["tile"])
         c = size / 2
         if kind == "laptop":
-            rrect(cv, c - 7, c - 6, c + 7, c + 3, 2, fill="", outline=col, width=1.6)
+            rect(cv, c - 7, c - 6, c + 7, c + 3, fill="", outline=col, width=1.6)
             cv.create_line(c - 9, c + 6, c + 9, c + 6, fill=col, width=2, capstyle="round")
         elif kind == "speaker":
-            rrect(cv, c - 6, c - 9, c + 6, c + 9, 3, fill="", outline=col, width=1.6)
+            rect(cv, c - 6, c - 9, c + 6, c + 9, fill="", outline=col, width=1.6)
             cv.create_oval(c - 3.5, c - 0.5, c + 3.5, c + 6.5, outline=col, width=1.6)
             cv.create_oval(c - 1.2, c - 6, c + 1.2, c - 3.6, fill=col, outline="")
         else:  # logo
@@ -1240,7 +1244,7 @@ def gui(cfg, path, demo=False):
             head = tk.Frame(m, bg=P["bg"])
             head.pack(fill="x", pady=(0, 12))
             icon_tile(head, P, "logo", P["bg"], size=32).pack(side="left")
-            tk.Label(head, text="Bluetooth Lag Sync", font=F["title"], bg=P["bg"], fg=P["text"]).pack(
+            tk.Label(head, text="bluetooth lag sync", font=F["title"], bg=P["bg"], fg=P["text"]).pack(
                 side="left", padx=(10, 8))
             self.pill = Pill(head, P, P["bg"])
             self.pill.pack(side="left")
@@ -1250,7 +1254,7 @@ def gui(cfg, path, demo=False):
             Button(head, P, "☀" if dark else "☾", self.toggle_theme, P["bg"], kind="icon", height=30, width=30,
                    font=(FAM, 12)).pack(side="right", padx=(0, 2))
 
-            tk.Label(m, text="SPEAKERS", font=F["label"], bg=P["bg"], fg=P["muted"], anchor="w").pack(
+            tk.Label(m, text=spaced("SPEAKERS"), font=F["label"], bg=P["bg"], fg=P["muted"], anchor="w").pack(
                 fill="x", pady=(0, 2))
             self.rows.clear()
             for sp in self.speakers:
@@ -1261,7 +1265,7 @@ def gui(cfg, path, demo=False):
                          justify="left").pack(fill="x", pady=4)
 
             self.timing_card = Card(m, P)
-            self.timing = tk.Canvas(self.timing_card.inner, width=W - 26, height=10, bg=P["card"],
+            self.timing = Bars(self.timing_card.inner, width=W - 26, height=10, bg=P["card"],
                                     highlightthickness=0)
             self.timing.pack()
             self.timing_progress = 0.0
@@ -1293,12 +1297,12 @@ def gui(cfg, path, demo=False):
             self.status = tk.Label(m, text=self.status_text, font=F["small"], bg=P["bg"], fg=P["muted"],
                                    wraplength=W, justify="left", anchor="w")
             self.status.pack(fill="x", pady=(10, 0))
-            tk.Frame(m, bg=P["border"], height=1).pack(fill="x", pady=(12, 8))
+            tk.Frame(m, bg=P["border_hi"], height=1).pack(fill="x", pady=(12, 8))
             foot = tk.Frame(m, bg=P["bg"])
             foot.pack(fill="x")
             tk.Label(foot, text=f"v{VERSION}", font=F["label"], bg=P["bg"], fg=mix(P["muted"], P["bg"], 0.3)).pack(
                 side="left")
-            tk.Label(foot, text="›", font=(FAM, 11, "bold"), bg=P["bg"], fg=P["accent"]).pack(side="right")
+            tk.Label(foot, text="→", font=(FAM, 10), bg=P["bg"], fg=P["accent"]).pack(side="right")
             tk.Label(foot, text="Pause music before Auto-match", font=F["small"], bg=P["bg"], fg=P["text"]).pack(
                 side="right", padx=(0, 4))
             self.update_state()
@@ -1549,7 +1553,7 @@ def gui(cfg, path, demo=False):
                 def step(t):
                     self.timing_progress = start + (1 - start) * t
                     self.draw_timing()
-                self.timing_card.tween(600, step)
+                self.timing.tween(600, step)
             else:
                 self.draw_timing()
 
@@ -1569,7 +1573,7 @@ def gui(cfg, path, demo=False):
             in_sync = max(totals) - min(totals) < 3
             x0, w = 2, W - 34
             cv.configure(height=30 + 36 * len(rows) + 20)
-            cv.create_text(x0, 9, text="TIMING", anchor="w", fill=P["muted"], font=F["label"])
+            cv.create_text(x0, 9, text=spaced("TIMING"), anchor="w", fill=P["muted"], font=F["label"])
             cv.create_text(x0 + w, 9, anchor="e", font=F["small"],
                            text=(f"✓  In sync at {int(total)} ms" if in_sync else "⚠  Out of sync"),
                            fill=P["ok"] if in_sync else P["warn"])
@@ -1577,13 +1581,13 @@ def gui(cfg, path, demo=False):
             for name, lag, d in rows:
                 cv.create_text(x0, y, text=name, anchor="w", fill=P["muted"], font=F["small"])
                 by = y + 15
-                cv.create_line(x0 + 3, by, x0 + w - 3, by, fill=P["soft"], width=6, capstyle="round")
+                cv.create_line(x0 + 3, by, x0 + w - 3, by, fill=P["soft"], width=6, capstyle="butt")
                 lw = w * lag / total * k
                 if lag > 0 and lw > 6:
-                    cv.create_line(x0 + 3, by, x0 + lw - 3, by, fill=P["lagbar"], width=6, capstyle="round")
+                    cv.create_line(x0 + 3, by, x0 + lw - 3, by, fill=P["lagbar"], width=6, capstyle="butt")
                 dw = w * d / total * k
                 if d > 0 and dw > 6:
-                    cv.create_line(x0 + lw + 4, by, x0 + lw + dw - 3, by, fill=P["accent"], width=6, capstyle="round")
+                    cv.create_line(x0 + lw + 4, by, x0 + lw + dw - 3, by, fill=P["accent"], width=6, capstyle="butt")
                 y += 36
             y += 2
             cv.create_oval(x0, y - 3, x0 + 6, y + 3, fill=P["lagbar"], outline="")

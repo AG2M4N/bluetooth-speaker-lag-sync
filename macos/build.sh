@@ -49,7 +49,7 @@ BUILD=$(mktemp -d)
 for arch in "${ARCHS[@]}"; do
     swiftc -O -swift-version 5 -parse-as-library \
         -target "$arch-apple-macos14.2" \
-        main.swift Room*.swift Updater.swift -o "$BUILD/EchoSync-$arch"
+        main.swift Room*.swift Updater.swift MicRecorder.swift -o "$BUILD/EchoSync-$arch"
 done
 lipo -create "$BUILD"/EchoSync-* -output "$APP/Contents/MacOS/EchoSync"
 rm -rf "$BUILD"

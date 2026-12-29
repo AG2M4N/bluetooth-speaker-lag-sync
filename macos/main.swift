@@ -124,7 +124,7 @@ extension CA {
             },
         ]
         if let tapUID {
-            desc[kAudioAggregateDeviceTapAutoStartKey] = true
+            desc[kAudioAggregateDeviceTapAutoStartKey] = false      // run even while nothing is playing
             desc[kAudioAggregateDeviceTapListKey] = [[kAudioSubTapUIDKey: tapUID, kAudioSubTapDriftCompensationKey: true]]
         }
         var id = AudioObjectID(kAudioObjectUnknown)
@@ -223,8 +223,8 @@ final class SyncEngine {
     private var procID: AudioDeviceIOProcID?
     private let queue = DispatchQueue(label: "EchoSync.io", qos: .userInteractive)
 
-    // Interleaved stereo delay line; 2 s at 192 kHz.
-    private let ringFrames = 192_000 * 2
+    // Interleaved stereo delay line; 6 s at 192 kHz, more than a room ever runs behind.
+    private let ringFrames = 192_000 * 6
     private let ring: UnsafeMutablePointer<Float>
     private var writeIndex = 0
 
@@ -238,6 +238,7 @@ final class SyncEngine {
     private var player: RoomPlayer?       // set while playing a room from another computer
     private var share: RoomShare?
     private var chunker: ShareChunker?
+    private var hushed = false
     private var written = 0               // frames captured since start
     private var timeBase: Double?         // host time (ms) at which frame 0 was captured, smoothed
     private var baseFrames = 0            // extra delay for every speaker, so the Mac waits for the room
@@ -259,6 +260,9 @@ final class SyncEngine {
             if share == nil { baseFrames = 0 }
         }
     }
+
+    /// Replaces this Mac's sound with silence, here and in the room, while Auto-match listens.
+    func hush(_ on: Bool) { queue.sync { hushed = on } }
 
     func setBaseDelay(ms: Double) { queue.sync { baseFrames = frames(ms) } }
 
@@ -390,8 +394,8 @@ final class SyncEngine {
             }
         } else {
             for i in 0..<inFrames {
-                ring[2 * w] = srcL.map { $0.ptr[i * $0.stride] } ?? 0
-                ring[2 * w + 1] = srcR.map { $0.ptr[i * $0.stride] } ?? 0
+                ring[2 * w] = hushed ? 0 : srcL.map { $0.ptr[i * $0.stride] } ?? 0
+                ring[2 * w + 1] = hushed ? 0 : srcR.map { $0.ptr[i * $0.stride] } ?? 0
                 w += 1; if w == n { w = 0 }
             }
         }
@@ -640,17 +644,19 @@ final class AppModel: ObservableObject {
     @Published var masterVolume: Double { didSet { UserDefaults.standard.set(masterVolume, forKey: "masterVolume"); pushToEngine() } }
     @Published var running = false
     @Published var calibrating = false
-    @Published var status = "Not running"
+    @Published var status = AppModel.idleStatus
 
     @Published var sharing = false
     @Published var shareStatus = AppModel.shareHint
 
     static let shared = AppModel()
+    static let idleStatus = "Press Start to play on the speakers below."
     static let shareHint = "Play this Mac's sound on every device in the room"
     let server = RoomServer()
     private let engine = SyncEngine()
     private var room: RoomShare?
     private var roomState: RoomState?
+    private var chirped: (device: String, at: Double)?
 
     @Published var joined: String?              // name of the room on another computer we're playing
     @Published var joinStatus = ""
@@ -729,6 +735,9 @@ final class AppModel: ObservableObject {
 
     // MARK: Speaker Room
 
+    /// Names of the devices playing this Mac's sound.
+    var listenerNames: [String] { roomState?.listeners ?? [] }
+
     /// How long after capture the Mac's own speakers are heard. Auto-match's numbers only hold for the
     /// set of speakers they were measured with: a Bluetooth speaker in the mix slows the others down too.
     private var ownLag: Double {
@@ -778,8 +787,10 @@ final class AppModel: ObservableObject {
             self.pushToEngine()
             self.shareStatus = Self.liveStatus(state)
         }
-        share.onChirp = { [weak self] heardAt in
+        share.onChirp = { [weak self] device, heardAt in
             guard let self, let state = self.roomState else { return }
+            self.chirped = (device, heardAt)
+            guard state.devices.contains(where: { $0.isMe && $0.id == device }) else { return }
             // The lag setting is what's being measured, so take it back out.
             self.engine.playChirp(capturedAt: heardAt - state.delay + state.lag)
         }
@@ -883,7 +894,7 @@ final class AppModel: ObservableObject {
         dropRoom()
         running = false
         engine.stop()
-        status = "Not running"
+        status = AppModel.idleStatus
     }
 
     /// The overall lag everyone is matched to (the slowest speaker), if measured.
@@ -895,10 +906,61 @@ final class AppModel: ObservableObject {
 
     // MARK: Auto-match
 
+    /// While sharing, the speakers to line up are the ones in the room: each device chirps in turn, this
+    /// Mac's microphone listens, and the room is told how much later than the fastest each one is.
+    private func matchRoom() async {
+        guard let room, let devices = roomState?.devices, devices.count >= 2 else {
+            status = "Join the room on another device first, then match"; return
+        }
+        status = "Asking for microphone access…"
+        guard await AVCaptureDevice.requestAccess(for: .audio) else {
+            status = "Microphone access is off. Turn it on in System Settings → Privacy & Security → Microphone."
+            return
+        }
+        let mic = MicRecorder()
+        do { try mic.start() } catch { status = error.localizedDescription; return }
+        calibrating = true
+        engine.hush(true)
+        defer {
+            engine.hush(false)
+            mic.stop()
+            calibrating = false
+        }
+        status = "Pausing the sound to listen…"
+        try? await Task.sleep(for: .milliseconds(Int((roomState?.delay ?? 0) + 500)))
+
+        var trials = Array(repeating: [Double](), count: devices.count)
+        for round in 1...3 {
+            for (i, device) in devices.enumerated() {
+                status = "Listening to \(device.name)… (\(round)/3)"
+                chirped = nil
+                room.askToChirp(device.id)
+                for _ in 0..<60 where chirped?.device != device.id { try? await Task.sleep(for: .milliseconds(50)) }
+                guard self.room === room, sharing else { return }
+                guard let chirped, chirped.device == device.id else { continue }
+                let done = chirped.at + 1300
+                try? await Task.sleep(for: .milliseconds(Int(max(0, done - RoomLink.hostNow()))))
+                // The microphone's own delay is the same for every device, so it cancels out.
+                let heard = mic.recording(from: chirped.at - 100, ms: 1350)
+                if let hit = Chirp.arrival(recording: heard, rate: mic.rate) { trials[i].append(Double(hit) / mic.rate * 1000 - 100) }
+            }
+        }
+        let lags = trials.map { Alignment.robustLatency($0) }
+        let missed = devices.indices.filter { lags[$0] == nil }.map { devices[$0].name }.joined(separator: ", ")
+        guard let fastest = lags.compactMap({ $0 }).min(), lags.compactMap({ $0 }).count >= 2 else {
+            status = "Couldn't clearly hear \(missed). Turn it up, bring it closer to this Mac and try again."
+            return
+        }
+        for (device, lag) in zip(devices, lags) { if let lag { room.setLag(device.id, ms: (lag - fastest).rounded()) } }
+        status = missed.isEmpty ? "Matched \(devices.count) devices in the room"
+            : "Matched the others, but couldn't clearly hear \(missed)"
+    }
+
     func autoMatch() async {
         guard !calibrating else { return }
+        if sharing { return await matchRoom() }
         let sel = selected
-        guard sel.count >= 2 else { status = "Turn on at least two speakers to match"; return }
+        guard sel.count >= 2 else { status = "Turn on two speakers, or share to a room, to match them"; return }
         guard let mic = CA.builtInMic(), let micUID = CA.string(mic, kAudioDevicePropertyDeviceUID) else {
             status = "No built-in microphone found"; return
         }
@@ -964,54 +1026,51 @@ extension Color {
     }
 }
 
-/// Near-black with a hint of green, thin borders, GitHub-style green accents.
+/// Black, with flat blocks of one bold colour at a time. Nothing is rounded and nothing glows.
 enum Palette {
-    static let bg = Color(hex: 0x0B0F0D)
-    static let card = Color(hex: 0x111614)
-    static let cardHover = Color(hex: 0x151B18)
-    static let border = Color(hex: 0x232B27)
-    static let borderHover = Color(hex: 0x34403A)
-    static let text = Color(hex: 0xE6EDF3)
-    static let muted = Color(hex: 0x8B949E)
-    static let track = Color(hex: 0x232B27)
-    static let lagBar = Color(hex: 0x3A443F)
-    static let accent = Color(hex: 0x3FB950)       // green: sliders, chips, links
-    static let mint = Color(hex: 0x3FB950)         // playing / in sync
-    static let peach = Color(hex: 0xD29922)        // warnings
-    static let primary = Color(hex: 0x238636)      // Start button
-    static let danger = Color(hex: 0xDA3633)       // Stop button
-    static let secondary = Color(hex: 0x161B19)
-    static let coral = danger
-    static let onAccent = Color.white
+    static let bg = Color(hex: 0x0B0B0B)
+    static let card = Color(hex: 0x161616)
+    static let cardHover = Color(hex: 0x1C1C1C)
+    static let raised = Color(hex: 0x292929)
+    static let border = Color(hex: 0x2D2D2D)
+    static let text = Color(hex: 0xF4F4F2)
+    static let muted = Color(hex: 0x929290)
+    static let track = Color(hex: 0x3C3C3B)
+    static let ink = Color(hex: 0x101010)          // text on a light colour
+    static let yellow = Color(hex: 0xF7EB67)       // the one thing to press, and whatever is on
+    static let yellowEdge = Color(hex: 0xB5A93A)
+    static let violet = Color(hex: 0x564FD6)       // off
+    static let sage = Color(hex: 0x7FB588)         // playing
+    static let pink = Color(hex: 0xE394AC)         // listening, and anything that needs attention
+    static let good = Color(hex: 0x9BD0A4)
 }
 
-/// Small monospaced uppercase label, like "BUILD & SHIP".
+extension Font {
+    static func headline(_ size: CGFloat) -> Font { .system(size: size, weight: .medium, design: .serif) }
+}
+
+/// Small spaced-out capitals above a section.
 struct SectionLabel: View {
     let text: String
     var color: Color = Palette.muted
     var body: some View {
-        Text(text.uppercased())
-            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-            .tracking(1.2)
-            .foregroundStyle(color)
+        Text(text.uppercased()).font(.system(size: 9.5, weight: .semibold)).tracking(1.8).foregroundStyle(color)
     }
 }
 
-/// Square tile with a thin border and a light icon.
+/// A flat square that takes on its colour when the thing it stands for is on.
 struct IconTile: View {
     let systemName: String
     var on = true
     var size: CGFloat = 32
-    var tint: Color = Palette.text
+    var tint: Color = Palette.yellow
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Palette.bg)
-            RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Palette.border, lineWidth: 1)
-            Image(systemName: systemName)
-                .font(.system(size: size * 0.4, weight: .regular))
-                .foregroundStyle(on ? tint : Palette.muted)
-        }
-        .frame(width: size, height: size)
+        Image(systemName: systemName)
+            .font(.system(size: size * 0.42, weight: .medium))
+            .foregroundStyle(on ? Palette.ink : Palette.muted)
+            .frame(width: size, height: size)
+            .background(on ? tint : Palette.raised)
+            .animation(.smooth(duration: 0.25), value: on)
     }
 }
 
@@ -1023,13 +1082,11 @@ struct PulseDot: View {
     var body: some View {
         ZStack {
             if pulsing {
-                Circle().fill(color.opacity(0.55))
-                    .scaleEffect(animate ? 2.8 : 1)
-                    .opacity(animate ? 0 : 0.8)
+                Circle().fill(color.opacity(0.5)).scaleEffect(animate ? 2.6 : 1).opacity(animate ? 0 : 0.8)
             }
             Circle().fill(color)
         }
-        .frame(width: 7, height: 7)
+        .frame(width: 6, height: 6)
         .onAppear {
             guard pulsing else { return }
             withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) { animate = true }
@@ -1037,60 +1094,54 @@ struct PulseDot: View {
     }
 }
 
-struct StatusPill: View {
-    let running: Bool
-    let calibrating: Bool
-
-    var body: some View {
-        let (text, color): (String, Color) =
-            calibrating ? ("Matching", Palette.peach) : running ? ("Playing", Palette.mint) : ("Off", Palette.muted)
-        HStack(spacing: 6) {
-            PulseDot(color: color, pulsing: running || calibrating).id(text)
-            Text(text.uppercased())
-                .font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(0.8)
-                .foregroundStyle(color)
-        }
-        .padding(.horizontal, 9).padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(color.opacity(0.1)))
-        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(color.opacity(0.3), lineWidth: 1))
-        .fixedSize()
-        .animation(.easeInOut(duration: 0.25), value: text)
-    }
-}
-
-/// Rounded, filled button with hover glow and a springy press.
-struct SoftButtonStyle: ButtonStyle {
-    var fill: Color
-    var foreground: Color
-    var bordered = false
+/// A solid slab with a visible edge that sinks when pressed.
+struct SlabButtonStyle: ButtonStyle {
+    var face: Color
+    var edge: Color
+    var label: Color
     func makeBody(configuration: Configuration) -> some View {
-        SoftButtonBody(configuration: configuration, fill: fill, foreground: foreground, bordered: bordered)
+        SlabBody(configuration: configuration, face: face, edge: edge, label: label)
     }
 }
 
-struct SoftButtonBody: View {
+struct SlabBody: View {
     let configuration: ButtonStyleConfiguration
-    let fill: Color
-    let foreground: Color
-    let bordered: Bool
+    let face: Color, edge: Color, label: Color
     @State private var hover = false
     @Environment(\.isEnabled) private var enabled
+    private let depth: CGFloat = 4
 
     var body: some View {
+        let sink = configuration.isPressed ? depth - 1 : 0
         configuration.label
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(foreground.opacity(enabled ? 1 : 0.45))
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(fill.opacity(enabled ? (hover ? 1 : 0.9) : 0.35)))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(hover ? Palette.borderHover : Palette.border, lineWidth: bordered ? 1 : 0))
-            .shadow(color: fill.opacity(hover && enabled && !bordered ? 0.3 : 0), radius: 8)
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .font(.system(size: 12.5, weight: .bold))
+            .foregroundStyle(label)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity).frame(height: 34)
+            .background(face.overlay(Color.white.opacity(hover && enabled ? 0.12 : 0)))
+            .offset(x: sink, y: sink)
+            .padding([.trailing, .bottom], depth)
+            .background { SlabEdge(depth: depth, sink: sink).fill(edge) }
+            .opacity(enabled ? 1 : 0.5)
             .contentShape(Rectangle())
-            .onHover { h in withAnimation(.easeOut(duration: 0.18)) { hover = h } }
-            .animation(.spring(response: 0.22, dampingFraction: 0.6), value: configuration.isPressed)
+            .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
+/// The bottom and right sides of a slab.
+struct SlabEdge: Shape {
+    var depth: CGFloat
+    var sink: CGFloat
+    var animatableData: CGFloat { get { sink } set { sink = newValue } }
+
+    func path(in r: CGRect) -> Path {
+        let w = r.width - depth, h = r.height - depth
+        var p = Path()
+        p.addLines([.init(x: sink, y: h + sink), .init(x: w + sink, y: h + sink), .init(x: w + sink, y: sink),
+                    .init(x: r.width, y: depth), .init(x: r.width, y: r.height), .init(x: depth, y: r.height)])
+        p.closeSubpath()
+        return p
     }
 }
 
@@ -1107,14 +1158,11 @@ struct IconButtonBody: View {
     var body: some View {
         configuration.label
             .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(hover ? Palette.text : Palette.muted)
+            .foregroundStyle(configuration.isPressed ? Palette.ink : hover ? Palette.text : Palette.muted)
             .frame(width: size, height: size)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(hover ? Palette.cardHover : .clear))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(hover ? Palette.border : .clear, lineWidth: 1))
-            .scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .background(configuration.isPressed ? Palette.yellow : hover ? Palette.raised : .clear)
             .contentShape(Rectangle())
-            .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
-            .animation(.spring(response: 0.2, dampingFraction: 0.55), value: configuration.isPressed)
+            .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }
     }
 }
 
@@ -1124,10 +1172,7 @@ struct CardBackground: ViewModifier {
         content
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(hover ? Palette.cardHover : Palette.card))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(hover ? Palette.borderHover : Palette.border, lineWidth: 1))
+            .background(hover ? Palette.cardHover : Palette.card)
             .onHover { h in withAnimation(.easeOut(duration: 0.2)) { hover = h } }
     }
 }
@@ -1136,7 +1181,7 @@ extension View {
     func card() -> some View { modifier(CardBackground()) }
 }
 
-/// Slider with a lavender fill and a knob that grows and glows while you drag.
+/// A thin line with a square handle that turns yellow while you drag it.
 struct SoftSlider: View {
     @Binding var value: Double
     var range: ClosedRange<Double>
@@ -1146,52 +1191,165 @@ struct SoftSlider: View {
 
     var body: some View {
         GeometryReader { geo in
-            let knob: CGFloat = dragging ? 17 : hover ? 15 : 13
-            let w = geo.size.width
+            let knob: CGFloat = 12, w = geo.size.width
             let frac = CGFloat((value - range.lowerBound) / (range.upperBound - range.lowerBound))
-            let x = knob / 2 + (w - knob) * min(1, max(0, frac))
+            let x = (w - knob) * min(1, max(0, frac)), color = dragging ? Palette.yellow : Palette.text
             ZStack(alignment: .leading) {
-                Capsule().fill(Palette.track).frame(height: 4)
-                Capsule().fill(Palette.accent).frame(width: max(4, x), height: 4)
-                Circle().fill(Palette.accent.opacity(dragging ? 0.28 : 0))
-                    .frame(width: knob + 12, height: knob + 12)
-                    .offset(x: x - knob / 2 - 6)
-                Circle().fill(Color.white)
+                Rectangle().fill(Palette.track).frame(height: 2)
+                Rectangle().fill(color).frame(width: x + knob / 2, height: 2)
+                Rectangle().fill(color)
                     .frame(width: knob, height: knob)
-                    .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
-                    .offset(x: x - knob / 2)
+                    .scaleEffect(dragging ? 1.3 : hover ? 1.15 : 1)
+                    .offset(x: x)
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { g in
-                    if !dragging { withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) { dragging = true } }
+                    if !dragging { withAnimation(.easeOut(duration: 0.12)) { dragging = true } }
                     let f = min(1, max(0, (g.location.x - knob / 2) / max(1, w - knob)))
                     var v = range.lowerBound + Double(f) * (range.upperBound - range.lowerBound)
                     if let step { v = (v / step).rounded() * step }
                     value = v
                 }
-                .onEnded { _ in withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { dragging = false } })
-            .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
+                .onEnded { _ in withAnimation(.easeOut(duration: 0.2)) { dragging = false } })
+            .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }
         }
         .frame(height: 20)
     }
 }
 
-/// Switch whose knob springs across.
+/// A square switch.
 struct SoftSwitch: View {
     @Binding var isOn: Bool
 
     var body: some View {
         ZStack(alignment: isOn ? .trailing : .leading) {
-            Capsule().fill(isOn ? Palette.primary : Palette.track)
-            Circle().fill(Color.white)
-                .padding(2.5)
-                .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+            Rectangle().fill(isOn ? Palette.yellow : Palette.raised)
+            Rectangle().fill(isOn ? Palette.ink : Palette.muted).frame(width: 14, height: 14).padding(3)
         }
-        .frame(width: 36, height: 21)
-        .contentShape(Capsule())
-        .onTapGesture { withAnimation(.spring(response: 0.3, dampingFraction: 0.68)) { isOn.toggle() } }
+        .frame(width: 36, height: 20)
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation(.snappy(duration: 0.22)) { isOn.toggle() } }
+        .accessibilityElement()
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(isOn ? "on" : "off")
+        .accessibilityAction { isOn.toggle() }
+    }
+}
+
+/// A speaker drawn in flat planes, for the corner of the hero.
+struct SpeakerArt: View {
+    var playing: Bool
+    var line: Color
+
+    var body: some View {
+        ZStack {
+            ForEach(0..<4) { i in
+                Circle().stroke(line.opacity(0.32 - Double(i) * 0.07), lineWidth: 1)
+                    .frame(width: 96 + CGFloat(i) * 44, height: 96 + CGFloat(i) * 44)
+                    .scaleEffect(playing ? 1 : 0.86)
+            }
+            Canvas { g, _ in
+                let f = CGRect(x: 12, y: 18, width: 50, height: 76), d = CGSize(width: 14, height: -12)
+                func plane(_ pts: [CGPoint], _ c: Color) {
+                    var p = Path(); p.addLines(pts); p.closeSubpath()
+                    g.fill(p, with: .color(c)); g.stroke(p, with: .color(Palette.ink), lineWidth: 1.2)
+                }
+                func at(_ x: CGFloat, _ y: CGFloat, _ back: Bool = false) -> CGPoint {
+                    .init(x: x + (back ? d.width : 0), y: y + (back ? d.height : 0))
+                }
+                plane([at(f.minX, f.minY), at(f.minX, f.minY, true), at(f.maxX, f.minY, true), at(f.maxX, f.minY)], .white)
+                plane([at(f.maxX, f.minY), at(f.maxX, f.minY, true), at(f.maxX, f.maxY, true), at(f.maxX, f.maxY)], Palette.yellowEdge)
+                plane([at(f.minX, f.minY), at(f.maxX, f.minY), at(f.maxX, f.maxY), at(f.minX, f.maxY)], Palette.yellow)
+                func cone(_ y: CGFloat, _ r: CGFloat) {
+                    let c = CGPoint(x: f.midX, y: y)
+                    for (k, color) in [(1.0, Palette.ink), (0.62, Color.white), (0.3, Palette.ink)] {
+                        g.fill(Path(ellipseIn: .init(x: c.x - r * k, y: c.y - r * k, width: 2 * r * k, height: 2 * r * k)), with: .color(color))
+                    }
+                }
+                cone(f.minY + 19, 10)
+                cone(f.minY + 51, 18)
+            }
+            .frame(width: 80, height: 100)
+        }
+        .frame(width: 96, height: 104)
+        .animation(.smooth(duration: 0.6), value: playing)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The top of the panel: one block of colour that says what is going on, with the two things you can do.
+struct Hero: View {
+    @ObservedObject var model: AppModel
+
+    private var look: (label: String, title: String, color: Color, ink: Color) {
+        if model.calibrating { return ("Listening", "lining up\nevery speaker", Palette.pink, Palette.ink) }
+        if let room = model.joined { return ("Joined", "playing along\nwith \(room)", Palette.sage, Palette.ink) }
+        if model.sharing {
+            let names = model.listenerNames
+            let title = names.isEmpty ? "live, waiting\nfor listeners" : names.count == 1 ? "live on\n\(names[0])" : "live on\n\(names.count) devices"
+            return ("Live", title, Palette.sage, Palette.ink)
+        }
+        if model.running {
+            let n = model.selected.count
+            return ("Playing", "playing on\n\(n) speaker\(n == 1 ? "" : "s")", Palette.sage, Palette.ink)
+        }
+        return ("Off", "every speaker,\none beat", Palette.violet, .white)
+    }
+
+    var body: some View {
+        let look = look, on = model.running || model.calibrating
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 7) {
+                PulseDot(color: look.ink, pulsing: on).id(look.label)
+                SectionLabel(text: look.label, color: look.ink)
+            }
+            .frame(height: 12)
+            Text(look.title)
+                .font(.headline(23)).foregroundStyle(look.ink)
+                .lineLimit(2).minimumScaleFactor(0.75)
+                .frame(width: 214, height: 58, alignment: .leading)
+                .padding(.top, 8)
+                .contentTransition(.opacity)
+            Text(model.status)
+                .font(.system(size: 11, weight: .medium)).foregroundStyle(look.ink.opacity(0.78))
+                .steady(model.status, lines: 2)
+                .frame(width: 214, alignment: .leading)
+                .padding(.top, 6)
+                .contentTransition(.opacity)
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                Button { model.running ? model.stop() : model.start() } label: {
+                    HStack(spacing: 8) {
+                        Text(model.running ? "Stop" : "Start")
+                        Image(systemName: model.running ? "stop.fill" : "arrow.right").font(.system(size: 11, weight: .bold))
+                    }
+                }
+                .buttonStyle(model.running ? SlabButtonStyle(face: .white, edge: Palette.ink.opacity(0.55), label: Palette.ink)
+                             : SlabButtonStyle(face: Palette.yellow, edge: Palette.yellowEdge, label: Palette.ink))
+                .keyboardShortcut(.defaultAction)
+                .disabled(model.calibrating)
+
+                Button { Task { await model.autoMatch() } } label: {
+                    Text(model.calibrating ? "Listening…" : "Auto-match")
+                }
+                .buttonStyle(SlabButtonStyle(face: Palette.ink, edge: .black.opacity(0.45), label: .white))
+                .disabled(model.calibrating)
+                .help("Lines up your speakers, or every device in the room while sharing, by listening with the Mac's microphone.")
+            }
+        }
+        .padding(14)
+        .frame(height: 190)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(alignment: .topTrailing) {
+            SpeakerArt(playing: on, line: look.ink).padding(.top, 14).padding(.trailing, 6)
+        }
+        .background(look.color)
+        .clipped()
+        .animation(.smooth(duration: 0.35), value: look.label)
+        .animation(.smooth(duration: 0.35), value: look.title)
+        .animation(.smooth(duration: 0.25), value: model.status)
     }
 }
 
@@ -1209,7 +1367,7 @@ struct SpeakerCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                IconTile(systemName: device.icon, on: s.enabled)
+                IconTile(systemName: device.icon, on: s.enabled, tint: Palette.text)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(device.name)
@@ -1223,10 +1381,7 @@ struct SpeakerCard: View {
                 }
                 Spacer(minLength: 4)
                 if s.enabled && isSlowest {
-                    SectionLabel(text: "Slowest", color: Palette.accent)
-                        .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(Palette.accent.opacity(0.1)))
-                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Palette.accent.opacity(0.3), lineWidth: 1))
+                    SectionLabel(text: "Slowest")
                         .help("Everyone else waits for this speaker")
                         .transition(.scale.combined(with: .opacity))
                 }
@@ -1268,7 +1423,7 @@ struct SpeakerCard: View {
     }
 }
 
-/// Lag (grey) + added delay (lavender) per speaker. Bars grow into place and
+/// Lag (grey) + added delay (yellow) per speaker. Bars grow into place and
 /// glide when delays change; when they all end together, everything is in sync.
 struct AlignmentView: View {
     let rows: [(name: String, lag: Double, delay: Double)]
@@ -1287,7 +1442,7 @@ struct AlignmentView: View {
                     Text(inSync ? "In sync at \(Int(total)) ms" : "Out of sync")
                 }
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(inSync ? Palette.mint : Palette.peach)
+                .foregroundStyle(inSync ? Palette.good : Palette.pink)
             }
             ForEach(rows.indices, id: \.self) { i in
                 let r = rows[i]
@@ -1297,10 +1452,10 @@ struct AlignmentView: View {
                         let w = geo.size.width
                         let k: Double = grown ? 1 : 0
                         ZStack(alignment: .leading) {
-                            Capsule().fill(Palette.track.opacity(0.6))
+                            Rectangle().fill(Palette.raised)
                             HStack(spacing: 2) {
-                                Capsule().fill(Palette.lagBar).frame(width: max(0, w * r.lag / total * k))
-                                Capsule().fill(Palette.accent).frame(width: max(0, w * r.delay / total * k))
+                                Rectangle().fill(Palette.muted).frame(width: max(0, w * r.lag / total * k))
+                                Rectangle().fill(Palette.yellow).frame(width: max(0, w * r.delay / total * k))
                             }
                         }
                     }
@@ -1308,8 +1463,8 @@ struct AlignmentView: View {
                 }
             }
             HStack(spacing: 14) {
-                legend("Speaker lag", Palette.lagBar)
-                legend("Added delay", Palette.accent)
+                legend("Speaker lag", Palette.muted)
+                legend("Added delay", Palette.yellow)
             }
         }
         .card()
@@ -1319,7 +1474,7 @@ struct AlignmentView: View {
 
     private func legend(_ title: String, _ color: Color) -> some View {
         HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 6, height: 6)
+            Rectangle().fill(color).frame(width: 6, height: 6)
             Text(title).font(.system(size: 10)).foregroundStyle(Palette.muted)
         }
     }
@@ -1328,9 +1483,9 @@ struct AlignmentView: View {
 struct HelpView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Tips").font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.text)
+            Text("good to know").font(.headline(19)).foregroundStyle(Palette.text)
             tip("dot.radiowaves.left.and.right", "Connect each Echo from the Bluetooth menu, then press ↻.")
-            tip("waveform.badge.mic", "Auto-match: pause music, keep the room quiet, and put the Mac where people sit.")
+            tip("waveform.badge.mic", "Auto-match: keep the room quiet and put the Mac where people sit. While sharing, it lines up every device in the room.")
             tip("ear", "By ear: play a song with a clear beat and nudge each delay until the double hit disappears.")
             tip("speaker.wave.2", "Your Mac's volume keys don't affect EchoSync. Use the sliders here.")
         }
@@ -1342,7 +1497,7 @@ struct HelpView: View {
 
     private func tip(_ icon: String, _ text: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon).foregroundStyle(Palette.accent).frame(width: 18)
+            Image(systemName: icon).foregroundStyle(Palette.yellow).frame(width: 18)
             Text(text).font(.system(size: 12)).foregroundStyle(Palette.text.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -1382,7 +1537,7 @@ struct QRCode: View {
             Image(nsImage: image).interpolation(.none).resizable().scaledToFit()
                 .frame(width: 176, height: 176)
                 .padding(12)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white))
+                .background(.white)
                 .accessibilityLabel("QR code for \(text)")
         }
     }
@@ -1401,9 +1556,9 @@ struct RoomCard: View {
     private var detail: (text: String, color: Color) {
         switch server.state {
         case .off: ("Let PCs, iPads and phones on your Wi-Fi play along", Palette.muted)
-        case .starting(let step): (step, Palette.peach)
-        case .running(let address, let ours): (ours ? address : "\(address)\nStarted elsewhere", Palette.mint)
-        case .failed(let reason): (reason, Palette.peach)
+        case .starting(let step): (step, Palette.pink)
+        case .running(let address, let ours): (ours ? address : "\(address)\nStarted elsewhere", Palette.good)
+        case .failed(let reason): (reason, Palette.pink)
         }
     }
 
@@ -1412,7 +1567,7 @@ struct RoomCard: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            row("Speaker Room", detail.text, detail.color, icon: "dot.radiowaves.left.and.right", on: server.isOn) {
+            row("speaker room", detail.text, detail.color, icon: "dot.radiowaves.left.and.right", on: server.isOn) {
                 if let address {
                     Button { withAnimation(.smooth(duration: 0.25)) { code = address } } label: { Image(systemName: "qrcode") }
                         .buttonStyle(IconButtonStyle()).help("Show a QR code to scan")
@@ -1433,7 +1588,7 @@ struct RoomCard: View {
                     .help(stoppable ? "Start or stop the room" : "Stop it where you started it")
             }
             Rectangle().fill(Palette.border).frame(height: 1)
-            row("Share Mac audio", model.shareStatus, Palette.muted, icon: "music.note", on: model.sharing) {
+            row("share Mac audio", model.shareStatus, Palette.muted, icon: "music.note", tint: Palette.sage, on: model.sharing) {
                 SoftSwitch(isOn: Binding(get: { model.sharing }, set: { model.setSharing($0) }))
                     .allowsHitTesting(!model.calibrating).opacity(model.calibrating ? 0.45 : 1)
             }
@@ -1472,20 +1627,20 @@ struct RoomCard: View {
     /// Always the same height: what's found, and the address box, take the place of the hint.
     @ViewBuilder private var joining: some View {
         if let room = model.joined {
-            row(room, model.joinStatus, Palette.mint, icon: "headphones", on: true) {
+            row(room, model.joinStatus, Palette.good, icon: "headphones", tint: Palette.pink, on: true) {
                 SoftSwitch(isOn: Binding(get: { true }, set: { _ in model.leaveRoom() })).help("Leave this room")
             }
         } else {
             HStack(spacing: 10) {
-                IconTile(systemName: "headphones", on: !others.isEmpty, tint: Palette.accent)
+                IconTile(systemName: "headphones", on: !others.isEmpty, tint: Palette.pink)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Join another room").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text).lineLimit(1)
+                    Text("join another room").font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text).lineLimit(1)
                     if typing {
                         TextField("192.168.0.5:8765", text: $typed)
                             .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced)).foregroundStyle(Palette.text)
                             .padding(.horizontal, 8).frame(height: 26)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Palette.bg))
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Palette.border))
+                            .background(Palette.bg)
+                            .overlay(alignment: .bottom) { Rectangle().fill(Palette.yellow).frame(height: 1) }
                             .frame(height: 28)
                             .focused($focused)
                             .onSubmit(joinTyped)
@@ -1493,7 +1648,7 @@ struct RoomCard: View {
                             .transition(.opacity)
                     } else {
                         Text(hint).font(.system(size: 11))
-                            .foregroundStyle(!model.joinStatus.isEmpty ? Palette.peach : others.isEmpty ? Palette.muted : Palette.mint)
+                            .foregroundStyle(!model.joinStatus.isEmpty ? Palette.pink : others.isEmpty ? Palette.muted : Palette.good)
                             .steady(hint, lines: 2)
                             .transition(.opacity)
                     }
@@ -1507,7 +1662,7 @@ struct RoomCard: View {
                     } else if others.count > 1 {
                         Menu("Join") { ForEach(others) { room in Button(room.name) { model.join(room.name, address: room.address) } } }
                             .menuStyle(.button).buttonStyle(.plain).fixedSize()
-                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.accent).tint(Palette.accent)
+                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.yellow).tint(Palette.yellow)
                             .disabled(model.calibrating).transition(.opacity)
                     }
                     Button { withAnimation(.smooth(duration: 0.25)) { typing.toggle() } } label: {
@@ -1527,7 +1682,7 @@ struct RoomCard: View {
 
     private func joinButton(_ title: String, _ action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .buttonStyle(.plain).font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.accent)
+            .buttonStyle(.plain).font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.yellow)
             .disabled(model.calibrating)
     }
 
@@ -1539,10 +1694,10 @@ struct RoomCard: View {
         return "\(host):\(c.port ?? 8765)"
     }
 
-    private func row(_ title: String, _ detail: String, _ color: Color, icon: String, on: Bool,
+    private func row(_ title: String, _ detail: String, _ color: Color, icon: String, tint: Color = Palette.yellow, on: Bool,
                      @ViewBuilder controls: () -> some View) -> some View {
         HStack(spacing: 10) {
-            IconTile(systemName: icon, on: on, tint: Palette.accent)
+            IconTile(systemName: icon, on: on, tint: tint)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Palette.text).lineLimit(1)
                 Text(detail).font(.system(size: 11)).foregroundStyle(color).steady(detail, lines: 2)
@@ -1572,12 +1727,12 @@ struct UpdateRow: View {
             HStack(spacing: 10) {
                 Text("\(update.version) is out").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.text).lineLimit(1)
                 link("What's new", Palette.muted) { NSWorkspace.shared.open(update.page) }
-                link("Update", Palette.accent) { Task { await updater.install(update) } }
+                link("Update", Palette.yellow) { Task { await updater.install(update) } }
                     .help("Downloads it, then reopens EchoSync. Sound stops for a few seconds.")
             }
-        case .installing(let step): note(step, Palette.peach)
+        case .installing(let step): note(step, Palette.pink)
         case .checking: note("Checking for updates…", Palette.muted)
-        case .failed(let reason): link(reason, Palette.peach) { check() }.help("\(reason) Click to try again.")
+        case .failed(let reason): link(reason, Palette.pink) { check() }.help("\(reason) Click to try again.")
         case .current: note("v\(updater.version) is the newest", Palette.muted)
         case .idle: link("v\(updater.version)", Palette.muted) { check() }.help("Check for updates")
         }
@@ -1606,7 +1761,7 @@ struct SteadyScroll<Content: View>: View {
     @State private var natural: CGFloat = 0
     @State private var held: CGFloat?
 
-    private var limit: CGFloat { max(300, (NSScreen.main?.visibleFrame.height ?? 800) - 230) }
+    private var limit: CGFloat { max(300, (NSScreen.main?.visibleFrame.height ?? 800) - 335) }
 
     var body: some View {
         ScrollView {
@@ -1680,10 +1835,8 @@ struct ContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Header
-            HStack(spacing: 10) {
-                IconTile(systemName: "hifispeaker.2.fill", size: 32, tint: Palette.accent)
-                Text("EchoSync").font(.system(size: 15, weight: .bold)).foregroundStyle(Palette.text)
-                StatusPill(running: model.running, calibrating: model.calibrating)
+            HStack(spacing: 4) {
+                Text("echosync").font(.headline(18)).foregroundStyle(Palette.text)
                 Spacer()
                 Button {
                     withAnimation(.easeInOut(duration: 0.6)) { spin += 360 }
@@ -1696,7 +1849,9 @@ struct ContentView: View {
                     .buttonStyle(IconButtonStyle(size: 28)).help("Tips")
                     .popover(isPresented: $showHelp, arrowEdge: .bottom) { HelpView() }
             }
-            .padding(.bottom, 4)
+            .padding(.trailing, -6)
+
+            Hero(model: model).padding(.bottom, 6)
 
             SteadyScroll {
                 VStack(alignment: .leading, spacing: 10) {
@@ -1711,17 +1866,12 @@ struct ContentView: View {
                     if !model.devices.contains(where: \.isBluetooth) {
                         Label("No Bluetooth speaker connected. Connect your Echo from the Bluetooth menu, then press ↻.",
                               systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11)).foregroundStyle(Palette.peach)
+                            .font(.system(size: 11)).foregroundStyle(Palette.pink)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    if !alignmentRows.isEmpty {
-                        AlignmentView(rows: alignmentRows)
-                            .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
-                    }
-
                     // Master volume
-                    HStack(spacing: 10) {
+                    HStack(spacing: 12) {
                         Image(systemName: "speaker.fill").font(.system(size: 11)).foregroundStyle(Palette.muted)
                         SoftSlider(value: $model.masterVolume, range: 0...1)
                         Image(systemName: "speaker.wave.3.fill").font(.system(size: 11)).foregroundStyle(Palette.muted)
@@ -1729,7 +1879,13 @@ struct ContentView: View {
                     .padding(.horizontal, 4).padding(.vertical, 6)
                     .help("Volume for all speakers")
 
+                    SectionLabel(text: "Other devices").padding(.top, 2)
                     RoomCard(model: model, server: model.server, finder: model.finder, code: $code)
+
+                    if !alignmentRows.isEmpty {
+                        AlignmentView(rows: alignmentRows)
+                            .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+                    }
                 }
             }
             .opacity(code == nil ? 1 : 0.12)
@@ -1749,56 +1905,14 @@ struct ContentView: View {
                 }
             }
 
-            // Actions
-            HStack(spacing: 10) {
-                Button {
-                    model.running ? model.stop() : model.start()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: model.running ? "stop.fill" : "play.fill")
-                            .contentTransition(.symbolEffect(.replace))
-                        Text(model.running ? "Stop" : "Start")
-                    }
-                    .frame(height: 16)
-                }
-                .buttonStyle(SoftButtonStyle(fill: model.running ? Palette.danger : Palette.primary,
-                                             foreground: Palette.onAccent))
-                .keyboardShortcut(.defaultAction)
-                .disabled(model.calibrating)
-
-                Button {
-                    Task { await model.autoMatch() }
-                } label: {
-                    HStack(spacing: 6) {
-                        if model.calibrating {
-                            ProgressView().controlSize(.mini)
-                            Text("Listening…")
-                        } else {
-                            Image(systemName: "waveform.badge.mic")
-                            Text("Auto-match")
-                        }
-                    }
-                    .frame(height: 16)
-                }
-                .buttonStyle(SoftButtonStyle(fill: Palette.secondary, foreground: Palette.text, bordered: true))
-                .disabled(model.calibrating)
-                .help("Pause your music first. Chirps each speaker and listens with the Mac mic.")
-            }
-
-            Text(model.status)
-                .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                .steady(model.status, lines: 2)
-                .contentTransition(.opacity)
-                .animation(.easeInOut(duration: 0.25), value: model.status)
-
             Rectangle().fill(Palette.border).frame(height: 1).padding(.top, 2)
             HStack {
                 UpdateRow(updater: model.updater)
                 Spacer()
                 Button { model.stop(); NSApp.terminate(nil) } label: {
                     HStack(spacing: 4) {
-                        Text("Quit EchoSync").foregroundStyle(Palette.text).lineLimit(1).fixedSize()
-                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(Palette.accent)
+                        Text("Quit").foregroundStyle(Palette.text).lineLimit(1).fixedSize()
+                        Image(systemName: "arrow.right").font(.system(size: 9, weight: .bold)).foregroundStyle(Palette.muted)
                     }
                     .font(.system(size: 11, weight: .medium))
                 }
@@ -1832,6 +1946,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         if urls.contains(where: { $0.host() == "share" }) { AppModel.shared.setSharing(true) }
+        if urls.contains(where: { $0.host() == "match" }) { Task { await AppModel.shared.autoMatch() } }
     }
 }
 

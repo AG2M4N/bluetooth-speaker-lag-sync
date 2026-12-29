@@ -56,7 +56,8 @@ MAX_TRACK_SECONDS = 15 * 60
 MAX_LAG_MS = 1500
 READY_TIMEOUT = 12.0     # how long "play" waits for slow devices before starting without them
 START_LEAD_MS = 500      # time for the start message to reach everyone
-LIVE_DELAY_MS = 900      # how far live sound runs behind, so Wi-Fi hiccups aren't heard
+LIVE_DELAY_MS = 900      # how far live sound runs behind at first, so Wi-Fi hiccups aren't heard
+MAX_LIVE_DELAY_MS = 5000 # how far it may grow for a device whose Wi-Fi pauses for longer
 MAX_LIVE_CHUNK = 16 + 192_000 * 4 // 2
 
 
@@ -81,12 +82,13 @@ class Profile:
     """One physical device: its name and settings, kept whichever browser it uses."""
 
     def __init__(self, kind: str, name: str, volume: float = 1.0, lag: float = 0.0, id: str = "", address: str = "",
-                 keys=(), seen: float = 0.0):
+                 keys=(), seen: float = 0.0, reserve: float = 0.0):
         self.id = id or secrets.token_hex(4)
         self.kind, self.name, self.volume, self.lag = kind, name, volume, lag
         self.address = address                 # where it was last seen
         self.keys = list(keys)[-20:]           # one per browser it has used
         self.seen = seen
+        self.reserve = reserve                 # ms of live sound its connection has needed in reserve
 
 
 class Profiles:
@@ -100,7 +102,8 @@ class Profiles:
                 for p in json.loads(path.read_text("utf-8"))[:200]:
                     self.all.append(Profile(text(p.get("kind"), 40, "Device"), text(p.get("name"), 40, "Device"),
                                             num(p.get("volume"), 0, 1, 1), num(p.get("lag"), 0, MAX_LAG_MS, 0),
-                                            str(p["id"]), str(p["address"]), map(str, p["keys"]), num(p.get("seen"), 0, 1e12, 0)))
+                                            str(p["id"]), str(p["address"]), map(str, p["keys"]), num(p.get("seen"), 0, 1e12, 0),
+                                            num(p.get("reserve"), 0, MAX_LIVE_DELAY_MS, 0)))
 
     def find(self, key: str, address: str, kind: str, hello: dict) -> Profile:
         found = next((p for p in self.all if key and key in p.keys), None)
@@ -137,7 +140,7 @@ class Device:
 
     def __init__(self, cid: str, ws: web.WebSocketResponse, address: str = "", sharing: bool = False):
         self.cid, self.ws, self.address, self.sharing = cid, ws, address, sharing
-        self.outbox: asyncio.Queue[bytes] = asyncio.Queue(maxsize=30)   # live audio, about 3 s
+        self.outbox: asyncio.Queue[bytes] = asyncio.Queue(maxsize=80)   # live audio, about 8 s
         self.profile: Profile | None = None    # known once it has said hello
         self.joined = False       # True once the person tapped Join (browsers need a tap to allow sound)
         self.ready: set[str] = set()   # tracks this device has downloaded and decoded
@@ -181,6 +184,7 @@ class Room:
         self.master, self.repeat = 1.0, False
         self.sharer: Device | None = None     # the computer sending live sound
         self.live_rate, self.live_epoch = 48_000, 0
+        self.reserve = LIVE_DELAY_MS
         self.changed = asyncio.Event()
         self.task: asyncio.Task | None = None
 
@@ -221,7 +225,7 @@ class Room:
             return None
         slowest = max([d.lag for d in self.devices.values() if d.joined and not d.sharing], default=0.0)
         return dict(id=self.sharer.id, name=self.sharer.profile.name, rate=self.live_rate, epoch=self.live_epoch,
-                    delay=LIVE_DELAY_MS + slowest)
+                    delay=self.reserve + slowest)
 
     def snapshot(self) -> dict:
         return dict(live=self.live(), t="state", queue=self.queue, current=self.current, next=self.upcoming(), status=self.status,
@@ -334,6 +338,13 @@ class Room:
         if self.sharer is not device:
             await self.end_live()
         await self.pause()
+        if self.sharer is not device:
+            # Start with what the devices here needed before, a little less each time in case it has got better.
+            self.reserve = LIVE_DELAY_MS
+            for d in self.listed():
+                d.profile.reserve = d.profile.reserve * 0.9 if d.profile.reserve > LIVE_DELAY_MS else 0.0
+                if d.joined:
+                    self.reserve = max(self.reserve, d.profile.reserve)
         self.sharer, self.live_rate = device, rate
         self.live_epoch += 1
         await self.broadcast()
@@ -347,6 +358,18 @@ class Room:
         if sharer:
             await self.send(sharer, dict(t="stopped"))
             await self.broadcast()
+
+    def make_room_for(self, device: Device, late: float) -> bool:
+        """Sound reached a device `late` ms after it was captured. Keep more in reserve if that was too close."""
+        need = min(MAX_LIVE_DELAY_MS, math.ceil((late * 1.25 + 250) / 250) * 250)
+        if not self.sharer or need <= LIVE_DELAY_MS:
+            return False
+        device.profile.reserve = max(device.profile.reserve, need)
+        self.profiles.save_soon()
+        if need <= self.reserve:
+            return False
+        self.reserve = need
+        return True
 
     def relay(self, device: Device, chunk: bytes):
         """One chunk of live sound: f64 first sample number, f64 server time in ms, then 16-bit stereo."""
@@ -375,6 +398,8 @@ class Room:
                 if other is not device and other.id == device.id and other.joined:
                     other.joined = False
                     await self.send(other, dict(t="replaced"))
+            if self.sharer:
+                self.reserve = max(self.reserve, device.profile.reserve)
         self.changed.set()
         if device.sharing:
             return await self.begin_live(device, int(num(m.get("rate"), 8000, 192_000, 48_000)))
@@ -390,6 +415,8 @@ class Room:
                 return
             device.drift = round(num(m.get("drift"), -9999, 9999, 0), 1) if m.get("drift") is not None else None
             device.rtt = round(num(m.get("rtt"), 0, 99999, 0), 1)
+            if self.make_room_for(device, num(m.get("late"), 0, MAX_LIVE_DELAY_MS, 0)):
+                await self.broadcast()
             return await self.broadcast(dict(t="sync", id=device.id, drift=device.drift, rtt=device.rtt))
         if kind in ("ready", "failed", "dropped"):
             if self.track(tid):
@@ -439,7 +466,7 @@ class Room:
         elif kind == "unshare":
             await self.end_live()
         elif kind == "chirp" and self.device(tid):   # Auto-sync: one device chirps, a microphone listens
-            await self.broadcast(dict(t="chirp", id=tid, at=now_ms() + START_LEAD_MS + 200))
+            await self.broadcast(dict(t="chirp", id=tid, at=now_ms() + 1200))
         elif kind == "tick":   # sync test: everyone clicks at the same moments
             lead = START_LEAD_MS + max([d.lag for d in self.listed()], default=0.0)
             await self.broadcast(dict(t="tick", at=now_ms() + lead, count=12, every=500))
@@ -501,7 +528,7 @@ async def info(request):
 async def qr(request):
     addresses = local_addresses() or ["127.0.0.1"]
     code = segno.make(f"http://{addresses[0]}:{request.app[PORT]}", error="m")
-    return web.Response(body=code.svg_inline(scale=8, border=2, dark="#0b0f0d", light="#ffffff").replace(
+    return web.Response(body=code.svg_inline(scale=8, border=2, dark="#0b0b0b", light="#ffffff").replace(
         "<svg ", '<svg xmlns="http://www.w3.org/2000/svg" ', 1).encode(), content_type="image/svg+xml")
 
 
@@ -559,7 +586,7 @@ async def socket_handler(request):
     """/ws is a page in a browser; /share is EchoSync sending live sound."""
     room = request.app[ROOM]
     sharing = request.path == "/share"
-    ws = web.WebSocketResponse(heartbeat=10, max_msg_size=MAX_LIVE_CHUNK if sharing else 64 * 1024)
+    ws = web.WebSocketResponse(heartbeat=25, max_msg_size=MAX_LIVE_CHUNK if sharing else 64 * 1024)
     await ws.prepare(request)
     device = Device(secrets.token_hex(4), ws, address_of(request), sharing)
     room.devices[device.cid] = device

@@ -1,5 +1,6 @@
 // Renders the EchoSync panel to a PNG for the README (no audio is touched).
 // Usage: macos/tools/screenshot.sh
+import CoreAudio
 import SwiftUI
 import AppKit
 
@@ -13,24 +14,21 @@ final class KeyWindow: NSWindow {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let model = AppModel()
-        var s = model.settings
-        for d in model.devices {
-            s[d.uid] = d.isBuiltIn ? SpeakerSettings(enabled: true, delayMs: 59, volume: 1, latencyMs: 317)
-                                   : SpeakerSettings(enabled: true, delayMs: 0, volume: 0.85, latencyMs: 376)
-        }
-        model.settings = s
+        let mac = model.devices.first { $0.isBuiltIn } ?? OutputDevice(id: 0, uid: "mac", name: "MacBook Air Speakers", transport: kAudioDeviceTransportTypeBuiltIn)
+        model.devices = [mac, OutputDevice(id: 1, uid: "echo", name: "Echo Dot", transport: kAudioDeviceTransportTypeBluetooth)]
+        model.settings = [mac.uid: SpeakerSettings(enabled: true, delayMs: 59, volume: 1, latencyMs: 317),
+                          "echo": SpeakerSettings(enabled: true, delayMs: 0, volume: 0.85, latencyMs: 376)]
         model.running = true
-        model.status = "Playing on 2 speakers"
+        model.status = "Matched 2 speakers"
+        model.server.state = .running(address: "192.168.0.10:8765", ours: true)
         let host = NSHostingView(rootView: ContentView(model: model))
-        let size = host.fittingSize
-        host.frame = NSRect(origin: .zero, size: size)
-        let win = KeyWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let win = KeyWindow(contentRect: NSRect(x: -4000, y: -4000, width: 360, height: 800), styleMask: [.borderless], backing: .buffered, defer: false)
         win.contentView = host
-        win.setFrameOrigin(NSPoint(x: -4000, y: -4000))
         app.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
-        host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(1.5))   // let the bars finish growing
+        RunLoop.main.run(until: Date().addingTimeInterval(1))     // let it measure itself and finish animating
+        win.setContentSize(host.fittingSize)
+        RunLoop.main.run(until: Date().addingTimeInterval(1))
         let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
         host.cacheDisplay(in: host.bounds, to: rep)
         try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))

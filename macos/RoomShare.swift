@@ -9,7 +9,10 @@ struct RoomState: Equatable {
     var delay: Double       // sound must be heard this long after it was captured
     var lag: Double         // extra lag of this Mac's speakers, found by Auto-sync
     var volume: Double      // 0...1, set from any device in the room
-    var listeners: [String] // names of the devices playing along
+    var devices: [Device]   // everything that makes sound in the room, this Mac included
+
+    struct Device: Equatable { var id: String; var name: String; var isMe: Bool }
+    var listeners: [String] { devices.filter { !$0.isMe }.map(\.name) }
 }
 
 /// One connection to a room: keeps the clocks lined up and passes messages on.
@@ -143,7 +146,8 @@ final class RoomShare: RoomLink {
     static let home = "127.0.0.1:8765"
 
     var onState: ((RoomState) -> Void)?       // main thread
-    var onChirp: ((Double) -> Void)?          // main thread; host time in ms at which it should be heard
+    /// Main thread. A device was asked to chirp, to be heard at this host time in ms.
+    var onChirp: ((_ device: String, _ at: Double) -> Void)?
 
     private var name = "", rate = 48_000.0
     private var pending = 0
@@ -173,6 +177,9 @@ final class RoomShare: RoomLink {
         }
     }
 
+    func askToChirp(_ device: String) { queue.async { self.send(["t": "chirp", "id": device]) } }
+    func setLag(_ device: String, ms: Double) { queue.async { self.send(["t": "device", "id": device, "lag": ms]) } }
+
     override func hello() { send(["t": "hello", "name": name, "rate": rate]) }
 
     override func received(_ m: [String: Any]) {
@@ -181,18 +188,20 @@ final class RoomShare: RoomLink {
             guard let live = m["live"] as? [String: Any], live["id"] as? String == id,
                   let delay = live["delay"] as? Double, let devices = m["devices"] as? [[String: Any]],
                   let me = devices.first(where: { $0["id"] as? String == id }) else { return }
-            let listeners = devices.filter {
-                $0["joined"] as? Bool == true && $0["sharing"] as? Bool != true && $0["muted"] as? Bool != true
-            }.compactMap { $0["name"] as? String }
+            let playing = devices.compactMap { d -> RoomState.Device? in
+                guard d["joined"] as? Bool == true, d["muted"] as? Bool != true,
+                      let device = d["id"] as? String, let name = d["name"] as? String else { return nil }
+                return .init(id: device, name: name, isMe: device == id)
+            }
             let volume = (me["volume"] as? Double ?? 1) * (m["master"] as? Double ?? 1)
-            let new = RoomState(delay: delay, lag: me["lag"] as? Double ?? 0, volume: volume, listeners: listeners)
+            let new = RoomState(delay: delay, lag: me["lag"] as? Double ?? 0, volume: volume, devices: playing)
             guard new != state else { return }
             state = new
             DispatchQueue.main.async { self.onState?(new) }
         case "chirp":
-            guard m["id"] as? String == id, let at = m["at"] as? Double else { return }
+            guard let device = m["id"] as? String, let at = m["at"] as? Double else { return }
             let host = at - offset
-            DispatchQueue.main.async { self.onChirp?(host) }
+            DispatchQueue.main.async { self.onChirp?(device, host) }
         case "stopped":
             finish("Sharing ended from another device.")
         default:

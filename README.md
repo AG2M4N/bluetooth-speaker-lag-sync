@@ -19,7 +19,7 @@ Bluetooth speakers play 150–400 ms after a computer's own speakers. That's why
 - 🎤 **Auto-match:** chirps the speakers and listens with the mic, then sets every delay automatically
 - 📊 **Timing view:** each speaker's lag plus its added delay; when the bars line up, you're in sync
 - 🎛️ **Fine-tuning:** adjust any speaker 1 ms at a time
-- 🌑 **Dark theme** with GitHub-style green accents and smooth animations (light theme on Linux/Windows too)
+- 🌑 **Bold dark look** where colour shows what's going on (light theme on Linux/Windows too)
 - 🧭 **Drift correction:** speakers never slowly wander apart
 
 ## Download
@@ -102,11 +102,11 @@ A small server for your own network. Nothing goes to the internet, and the other
    - **Songs:** press **Add songs** on any device (MP3, AAC, WAV, FLAC and more, up to 15 minutes each).
    - **Anything on a Mac** (Spotify, YouTube, games): press **Share Mac audio** on the Mac running the room, or turn on **Share Mac audio** in EchoSync. It starts the room too if needed. The Mac's own speakers wait for the other devices, so everything stays together.
    - **On another Mac with EchoSync:** no browser needed. Under **Join another room** in its panel, pick the room, or type the address of a room on a PC. It plays through EchoSync, so that Mac's own Bluetooth speakers stay in sync too.
-4. For Bluetooth speakers and leftover lag, pause the music and press **Auto-sync** on the computer running the room, opened as `http://localhost:8765`. Its microphone listens to each device and sets the lag. Browsers don't allow the microphone on the other devices' addresses.
+4. For Bluetooth speakers and leftover lag, let the microphone line the devices up. While sharing a Mac's sound, click **Auto-match** in EchoSync: it silences the music for a moment, each device chirps, and the Mac listens. For songs, press **Auto-sync** on the computer running the room, opened as `http://localhost:8765`. Browsers don't allow the microphone on the other devices' addresses.
 
 Good to know:
 
-- Shared sound runs about a second behind, so it suits music, not watching video on the Mac.
+- Shared sound runs one to five seconds behind, so it suits music, not watching video on the Mac. The room picks the shortest delay your Wi-Fi can keep up with, and remembers it.
 - iPads and iPhones must keep the page open and the screen on. Set **Auto-Lock** to **Never** while playing.
 - Each device appears once and keeps its name, volume and lag, even in another browser. If two browsers on it are open, the last one to join plays. Click a name to rename it.
 - Anyone on your network can join and control the room. Songs are deleted when the server stops.
@@ -157,6 +157,7 @@ dbus-run-session -- app/tests/integration_test.sh     # end-to-end on a real Pip
 python3 server/tests/test_room.py                     # Speaker Room server
 python3 server/tests/test_sync.py                     # songs in sync across real browsers (needs playwright)
 python3 server/tests/test_live.py                     # live sound and Auto-sync (needs playwright and numpy)
+python3 server/tests/test_wifi.py                     # live sound over Wi-Fi that keeps pausing (same)
 ```
 
 GitHub Actions builds the Mac app and the Windows `.exe` and runs every test on each push. To release, set the new number in `VERSION` and `app/bluetooth_lag_sync.py`, then push a matching `v*` tag. That publishes all the downloads, and EchoSync offers the update.
@@ -165,6 +166,7 @@ GitHub Actions builds the Mac app and the Windows `.exe` and runs every test on 
 
 ```
 macos/main.swift                  the whole Mac app (audio engine, auto-match, SwiftUI panel)
+macos/MicRecorder.swift           hears each device chirp, for Auto-match
 macos/Updater.swift               updates EchoSync from GitHub releases
 macos/RoomServer.swift            starts and stops the bundled Speaker Room server
 macos/RoomListener.swift          plays a room from another computer on this Mac's speakers

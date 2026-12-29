@@ -68,6 +68,7 @@ class Player {
   }
 
   sampleClock() {
+    this.lastTick = performance.now();
     if (this.ctx.state !== "running") { this.map = []; this.runningSince = null; return; }
     // The audio clock runs ahead for a moment while the sound hardware starts, so let it settle first.
     this.runningSince ??= performance.now();
@@ -551,6 +552,7 @@ function renderPill() {
     : state?.live ? ["Live", "ok"] : playing ? ["Playing", "ok"] : ["Connected", "ok"];
   setText($("pill"), label);
   $("pill").className = `pill ${look}`;
+  document.body.dataset.playing = open && (!!state?.live || playing);
 }
 
 function render() {
@@ -735,7 +737,8 @@ setInterval(() => {
   apply();
   player.correct();
 }, 400);
-setInterval(() => { if (joined) send({ t: "report", drift: live.info ? live.drift : player.source ? player.drift : null, rtt: clock.rtt ?? 0 }); }, 2000);
+setInterval(() => { if (joined) send({ t: "report", drift: live.info ? live.drift : player.source ? player.drift : null, rtt: clock.rtt ?? 0,
+  late: live.info ? live.takeLate() : 0 }); }, 2000);
 setInterval(frame, 200);
 
 fetch("/api/info").then(r => r.json()).then(({ urls }) => {

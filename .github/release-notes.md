@@ -1,4 +1,10 @@
-**New in 1.1.1:** EchoSync's panel is smooth and steady. It keeps its size while it's open, nearby rooms appear in place with a Join button, and the QR code opens over the panel. EchoSync 1.1.0 can update itself: click **Update** at the bottom of its panel.
+**New in 1.2**
+
+- **No more stopping on weak Wi-Fi.** The room measures how late sound reaches each device and keeps enough in reserve. Before, an iPad whose Wi-Fi paused for a second would stop and sync again, over and over.
+- **Auto-match lines up the whole room.** While you share your Mac's sound, it listens to every device, iPads and phones included.
+- **A new look everywhere:** black, with bold blocks of colour that show what's going on.
+
+EchoSync 1.1.0 and later can update itself: click **Update** at the bottom of its panel. Reload the room page on your other devices afterwards.
 
 **New in 1.1: play in sync on every device in the house.** Run a Speaker Room on one computer, and PCs, iPads and phones on your Wi-Fi join from the browser.
 

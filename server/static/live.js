@@ -7,6 +7,8 @@ class Live {
     this.clock = clock;
     this.info = null;
     this.drift = null;
+    this.gaps = 0;                                  // times the sound ran out
+    this.late = 0;                                  // longest time sound took to get here since last asked, ms
   }
 
   begin(info) {
@@ -62,6 +64,10 @@ class Live {
       this.right[i] = pcm[2 * k + 1] / 32768;
     }
     this.stamp = { n, t };
+    // The room keeps enough sound in reserve for the slowest arrival. A page that was frozen isn't slow Wi-Fi.
+    if (this.clock.ready && this.player.usable && performance.now() - this.player.lastTick < 1500) {
+      this.late = Math.max(this.late, this.clock.now() - t + this.player.output * 1000);
+    }
     this.schedule();
   }
 
@@ -77,6 +83,7 @@ class Live {
     if (!usable || !this.clock.ready) return;
     const block = Math.round(ctx.sampleRate / 20);
     if (this.frame === null || this.frame / ctx.sampleRate < ctx.currentTime + 0.02) {
+      if (this.blocks.length) this.gaps++;
       this.restart();
       this.frame = Math.ceil((ctx.currentTime + 0.08) * ctx.sampleRate);
     }
@@ -123,6 +130,12 @@ class Live {
     if (this.blocks.length > 60) this.blocks.shift();
     this.frame += block;
     this.position += step * block;
+  }
+
+  takeLate() {
+    const late = this.late;
+    this.late = 0;
+    return Math.min(late, 5000);
   }
 
   /** Capture time (server ms) of the sample playing at this audio-clock time. Used by tests. */

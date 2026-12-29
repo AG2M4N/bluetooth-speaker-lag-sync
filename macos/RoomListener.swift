@@ -14,6 +14,7 @@ final class RoomPlayer {
     var ownLag = 0.0              // how long after "capture" the speakers are heard, ms
     var lag = 0.0                 // the room's extra lag for this Mac, ms
     private(set) var drift: Double?
+    private var late = 0.0        // longest time sound took to get here since last asked, ms
 
     private var source = Source.none, upcoming: Source?
     private var position: Double?
@@ -63,7 +64,14 @@ final class RoomPlayer {
             }
             last = i
             stamp = (n, t)
+            late = max(late, RoomLink.hostNow() + clockOffset - t + ownLag)
         }
+    }
+
+    /// The room keeps enough sound in reserve for the slowest arrival.
+    func takeLate() -> Double {
+        defer { late = 0 }
+        return min(5000, max(0, late))
     }
 
     /// The room asked this Mac to chirp. Ignores `lag`, because that is what's being measured.
@@ -254,8 +262,8 @@ final class RoomListener: RoomLink {
         beat += 1
         guard beat % 2 == 0 else { return }
         audio {
-            let drift = self.player.drift
-            self.queue.async { self.send(["t": "report", "drift": drift.map { $0 as Any } ?? NSNull(), "rtt": self.rtt]) }
+            let drift = self.player.drift, late = self.player.takeLate()
+            self.queue.async { self.send(["t": "report", "drift": drift.map { $0 as Any } ?? NSNull(), "rtt": self.rtt, "late": late]) }
         }
     }
 
